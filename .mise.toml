@@ -1,0 +1,4 @@
+[tools]
+ruby = "4.0.10"
+# psql, pg_dump and createdb against the docker server.
+postgres = "18"

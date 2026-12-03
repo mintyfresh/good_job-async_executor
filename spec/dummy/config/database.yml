@@ -1,0 +1,17 @@
+default: &default
+  adapter: postgresql
+  encoding: unicode
+  pool: <%= ENV.fetch('RAILS_MAX_THREADS', 5) %>
+  timeout: 5000
+  host: <%= ENV.fetch('DATABASE_HOST', '127.0.0.1') %>
+  port: <%= ENV.fetch('DATABASE_PORT', 5436) %>
+  username: <%= ENV.fetch('DATABASE_USERNAME', 'good_job_async_executor') %>
+  password: <%= ENV.fetch('DATABASE_PASSWORD', 'good_job_async_executor') %>
+
+development:
+  <<: *default
+  database: <%= ENV.fetch('DATABASE', 'good_job_async_executor_development') %>
+
+test:
+  <<: *default
+  database: <%= ENV.fetch('DATABASE', 'good_job_async_executor_test') %>
