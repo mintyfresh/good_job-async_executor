@@ -1,6 +1,8 @@
 # typed: true
 # frozen_string_literal: true
 
+require 'active_support/core_ext/object/blank'
+
 module GoodJob
   module AsyncExecutor
     # How a queue group runs jobs: on plain threads, or as fibers across one or more reactor threads.

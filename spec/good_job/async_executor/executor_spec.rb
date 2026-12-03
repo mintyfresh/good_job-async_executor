@@ -1,0 +1,286 @@
+# frozen_string_literal: true
+
+require 'concurrent'
+require 'good_job/async_executor/executor'
+
+RSpec.describe GoodJob::AsyncExecutor::Executor do
+  subject(:executor) { described_class.new(shape:, name: 'test-pool') }
+
+  let(:shape) { GoodJob::AsyncExecutor::QueueShape.parse(shape_string, default_threads: 1) }
+  let(:shape_string) { '2x3f' }
+
+  # Gates that blocked tasks wait on; opened in `after` so no reactor is left with a stuck fiber.
+  let(:gates) { [] }
+
+  after :each do
+    gates.each(&:close)
+    executor.shutdown
+    raise 'Executor did not terminate' unless executor.wait_for_termination(5)
+  end
+
+  # Polls until the block is truthy, failing after the timeout.
+  def wait_until(timeout: 2)
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout
+    until yield
+      raise 'Timed out waiting for condition' if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+
+      sleep 0.005
+    end
+  end
+
+  # Posts a task that blocks until its gate is closed, recording that it started.
+  def post_blocker(started)
+    gate = Thread::Queue.new
+    gates << gate
+    executor.post do
+      started << Thread.current
+      gate.pop
+    end
+  end
+
+  # Tracks in-flight tasks per reactor thread and the most seen at once.
+  def track_concurrency(in_flight, peak, lock)
+    lock.synchronize do
+      in_flight[Thread.current] += 1
+      peak[Thread.current] = [peak[Thread.current], in_flight[Thread.current]].max
+    end
+    yield
+  ensure
+    lock.synchronize { in_flight[Thread.current] -= 1 }
+  end
+
+  describe 'slot counting' do
+    it 'reports every slot free when idle' do
+      expect(executor.ready_worker_count).to eq(6)
+    end
+
+    it 'runs a 7th task only once a slot frees', :aggregate_failures do
+      started = Thread::Queue.new
+      6.times { post_blocker(started) }
+      wait_until { started.size == 6 }
+      expect(executor.ready_worker_count).to eq(0)
+
+      seventh = Concurrent::Event.new
+      expect(executor.post { seventh.set }).to be(true)
+      expect(seventh.wait(0.1)).to be(false)
+      expect(executor.ready_worker_count).to eq(0)
+
+      gates.each(&:close)
+      expect(seventh.wait(1)).to be(true)
+      wait_until { executor.ready_worker_count == 6 }
+    end
+
+    it 'passes post arguments to the task' do
+      result = Concurrent::IVar.new
+      executor.post(1, 2) { |a, b| result.set(a + b) }
+
+      expect(result.value(1)).to eq(3)
+    end
+
+    it 'raises without a block' do
+      expect { executor.post }.to raise_error(ArgumentError)
+    end
+  end
+
+  describe 'real concurrency' do
+    let(:shape_string) { '50f' }
+
+    it 'runs 50 sleeping tasks at once', :aggregate_failures do
+      latch = Concurrent::CountDownLatch.new(50)
+      started_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      50.times do
+        executor.post do
+          sleep 0.2
+          latch.count_down
+        end
+      end
+
+      expect(latch.wait(2)).to be(true)
+      expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started_at).to be < 0.6
+    end
+  end
+
+  describe 'spreading across reactors' do
+    let(:shape_string) { '5x10f' }
+
+    it 'runs 50 sleeping tasks on exactly 5 reactor threads', :aggregate_failures do
+      threads = Concurrent::Set.new
+      latch = Concurrent::CountDownLatch.new(50)
+      50.times do
+        executor.post do
+          threads << Thread.current
+          sleep 0.1
+          latch.count_down
+        end
+      end
+
+      expect(latch.wait(2)).to be(true)
+      expect(threads.size).to eq(5)
+      expect(threads.map(&:name)).to match_array((0...5).map { |i| "test-pool-reactor-#{i}" })
+    end
+  end
+
+  describe 'concurrent-ruby wrappers' do
+    it 'runs a Future' do
+      expect(Concurrent::Future.new(executor:) { 42 }.execute.value(1)).to eq(42)
+    end
+
+    it 'runs a ScheduledTask once', :aggregate_failures do
+      runs = Concurrent::AtomicFixnum.new
+      task = Concurrent::ScheduledTask.new(0.05, executor:) { runs.increment }.execute
+
+      expect(task.value(1)).to eq(1)
+      sleep 0.1
+      expect(runs.value).to eq(1)
+    end
+  end
+
+  describe 'errors' do
+    subject(:executor) { described_class.new(shape:, name: 'test-pool', on_error: -> (error) { errors << error }) }
+
+    let(:errors) { Thread::Queue.new }
+    let(:fatal_error) { Class.new(Exception) } # rubocop:disable Lint/InheritException
+
+    it 'frees the slot of a task that raises a StandardError or an Exception, reports both, and keeps serving',
+       :aggregate_failures do
+      error_class = fatal_error
+      executor.post { raise 'boom' }
+      executor.post { raise error_class, 'fatal boom' }
+      wait_until { executor.ready_worker_count == 6 && errors.size == 2 }
+
+      expect(Array.new(2) { errors.pop.message }).to contain_exactly('boom', 'fatal boom')
+      expect(Concurrent::Future.new(executor:) { :still_serving }.execute.value(1)).to eq(:still_serving)
+    end
+
+    it 'keeps serving after many fatal errors on a single slot', :aggregate_failures do
+      error_class = fatal_error
+      single = described_class.new(shape: GoodJob::AsyncExecutor::QueueShape.parse('1f', default_threads: 1),
+                                   name: 'single', on_error: -> (error) { errors << error })
+      20.times { single.post { raise error_class } }
+
+      expect(Concurrent::Future.new(executor: single) { :ok }.execute.value(1)).to eq(:ok)
+      expect(errors.size).to eq(20)
+      expect(single.ready_worker_count).to eq(1)
+    ensure
+      single&.shutdown
+      single&.wait_for_termination(1)
+    end
+
+    it 'leaves a Future rejected when its task raises a StandardError', :aggregate_failures do
+      future = Concurrent::Future.new(executor:) { raise ArgumentError, 'bad' }.execute
+
+      expect(future.wait(1)).to be_rejected
+      expect(future.reason).to be_a(ArgumentError)
+      wait_until { executor.ready_worker_count == 6 }
+    end
+  end
+
+  describe 'default error reporting' do
+    it 'reports escaping errors to GoodJob.on_thread_error, or to stderr without GoodJob', :aggregate_failures do
+      report = lambda do
+        executor.post { raise 'escaped' }
+        wait_until { executor.ready_worker_count == 6 }
+      end
+
+      if GoodJob.respond_to?(:_on_thread_error)
+        allow(GoodJob).to receive(:_on_thread_error)
+        report.call
+        expect(GoodJob).to have_received(:_on_thread_error).with(an_object_having_attributes(message: 'escaped'))
+      else
+        expect(&report).to output(/test-pool: RuntimeError: escaped/).to_stderr
+      end
+    end
+  end
+
+  describe 'posting from inside a task' do
+    let(:shape_string) { '1x1f' }
+
+    it 'chains 100 posts without exceeding the limit', :aggregate_failures do
+      in_flight = Hash.new(0)
+      peak = Hash.new(0)
+      lock = Mutex.new
+      done = Concurrent::Event.new
+      step = lambda do |remaining|
+        track_concurrency(in_flight, peak, lock) do
+          remaining.zero? ? done.set : executor.post(remaining - 1, &step)
+          # Yields while still holding the slot, so the posted task would overlap this one if the limit leaked.
+          sleep 0.001
+        end
+      end
+      executor.post(99, &step)
+
+      expect(done.wait(5)).to be(true)
+      expect(peak.values).to eq([1])
+      wait_until { executor.ready_worker_count == 1 }
+    end
+  end
+
+  describe 'posting from many threads' do
+    let(:shape_string) { '3x4f' }
+
+    it 'runs every task exactly once without exceeding the limit', :aggregate_failures do
+      runs = Concurrent::Map.new
+      in_flight = Hash.new(0)
+      peak = Hash.new(0)
+      lock = Mutex.new
+      latch = Concurrent::CountDownLatch.new(500)
+      posters = Array.new(10) do |t|
+        Thread.new do
+          50.times do |i|
+            executor.post do
+              track_concurrency(in_flight, peak, lock) do
+                runs.compute([t, i]) { |count| (count || 0) + 1 }
+                sleep 0.001
+              end
+              latch.count_down
+            end
+          end
+        end
+      end
+      posters.each(&:join)
+
+      expect(latch.wait(5)).to be(true)
+      expect(runs.size).to eq(500)
+      expect(runs.values.uniq).to eq([1])
+      expect(peak.values).to all(be <= 4)
+      wait_until { executor.ready_worker_count == 12 }
+    end
+  end
+
+  describe 'lifecycle' do
+    it 'is running until shut down' do
+      expect(executor).to have_attributes(running?: true, shuttingdown?: false, shutdown?: false)
+    end
+
+    it 'finishes in-flight and queued tasks on shutdown, then refuses new posts', :aggregate_failures do
+      started = Thread::Queue.new
+      7.times { post_blocker(started) }
+      wait_until { started.size == 6 }
+
+      executor.shutdown
+      expect(executor).to have_attributes(running?: false, shuttingdown?: true, shutdown?: false)
+      expect(executor.post { nil }).to be(false)
+      expect(executor.wait_for_termination(0.05)).to be(false)
+
+      gates.each(&:close)
+      expect(executor.wait_for_termination(2)).to be(true)
+      expect(started.size).to eq(7)
+      expect(executor).to have_attributes(running?: false, shuttingdown?: false, shutdown?: true)
+    end
+
+    it 'stops a blocked executor on kill', :aggregate_failures do
+      started = Thread::Queue.new
+      post_blocker(started)
+      wait_until { started.size == 1 }
+
+      executor.kill
+
+      expect(executor.wait_for_termination(1)).to be(true)
+      expect(executor).to be_shutdown
+    end
+
+    it 'names its stats' do
+      expect(executor.stats_extras).to eq(reactors: 2, fibers_per_reactor: 3)
+    end
+  end
+end
