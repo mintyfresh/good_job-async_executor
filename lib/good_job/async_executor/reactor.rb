@@ -68,13 +68,11 @@ module GoodJob
       end
 
       # Waits for the thread to exit, for at most `timeout` seconds (forever when nil). Nil if it is still running.
-      # A thread that died with an exception counts as exited: the error was already reported.
+      # `run` rescues everything, so the thread never ends with an exception for this to re-raise.
       #
       #: (Float | Integer | nil) -> Thread?
       def join(timeout)
         @thread.join(timeout)
-      rescue Exception # rubocop:disable Lint/RescueException
-        @thread
       end
 
     private

@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require 'timeout'
 require 'concurrent'
 require 'good_job/async_executor/executor'
 
@@ -156,8 +157,9 @@ RSpec.describe GoodJob::AsyncExecutor::Executor do
       error_class = fatal_error
       single = described_class.new(shape: GoodJob::AsyncExecutor::QueueShape.parse('1f', default_threads: 1),
                                    name: 'single', on_error: -> (error) { errors << error })
-      20.times do
-        single.post { raise error_class }
+      # Two at a time, the cap for one slot, so the queued task starts right after the first one's fatal error.
+      10.times do
+        2.times { expect(single.post { raise error_class }).to be(true) }
         wait_until { single.ready_worker_count == 1 }
       end
 
@@ -363,6 +365,31 @@ RSpec.describe GoodJob::AsyncExecutor::Executor do
       expect(executor.wait_for_termination(2)).to be(true)
       expect(started.size).to eq(7)
       expect(executor).to have_attributes(running?: false, shuttingdown?: false, shutdown?: true)
+    end
+
+    context 'when waiting for a reactor that is still busy' do
+      before(:each) do
+        started = Thread::Queue.new
+        post_blocker(started)
+        wait_until { started.size == 1 }
+        executor.shutdown
+      end
+
+      it 'lets Timeout interrupt wait_for_termination', :aggregate_failures do
+        expect { Timeout.timeout(0.1) { executor.wait_for_termination } }.to raise_error(Timeout::Error)
+        expect(executor).to be_shuttingdown
+      end
+
+      it 'lets an exception raised into the waiting thread propagate', :aggregate_failures do
+        interrupted = Class.new(StandardError)
+        waiter = Thread.new { executor.wait_for_termination }
+        waiter.report_on_exception = false
+        wait_until { waiter.status == 'sleep' }
+        waiter.raise(interrupted)
+
+        expect { waiter.join(1) }.to raise_error(interrupted)
+        expect(executor).to be_shuttingdown
+      end
     end
 
     it 'stops a blocked executor on kill', :aggregate_failures do
