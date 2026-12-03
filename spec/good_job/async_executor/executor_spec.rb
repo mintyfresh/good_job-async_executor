@@ -156,7 +156,10 @@ RSpec.describe GoodJob::AsyncExecutor::Executor do
       error_class = fatal_error
       single = described_class.new(shape: GoodJob::AsyncExecutor::QueueShape.parse('1f', default_threads: 1),
                                    name: 'single', on_error: -> (error) { errors << error })
-      20.times { single.post { raise error_class } }
+      20.times do
+        single.post { raise error_class }
+        wait_until { single.ready_worker_count == 1 }
+      end
 
       expect(Concurrent::Future.new(executor: single) { :ok }.execute.value(1)).to eq(:ok)
       expect(errors.size).to eq(20)
@@ -172,6 +175,98 @@ RSpec.describe GoodJob::AsyncExecutor::Executor do
       expect(future.wait(1)).to be_rejected
       expect(future.reason).to be_a(ArgumentError)
       wait_until { executor.ready_worker_count == 6 }
+    end
+  end
+
+  describe 'a task stopped with Async::Stop' do
+    it 'frees its slot and the reactor keeps serving', :aggregate_failures do
+      executor.post { raise Async::Stop }
+      wait_until { executor.ready_worker_count == 6 }
+
+      expect(Concurrent::Future.new(executor:) { :ok }.execute.value(1)).to eq(:ok)
+    end
+  end
+
+  describe 'an error handler that raises a non-StandardError' do
+    subject(:executor) do
+      described_class.new(shape:, name: 'test-pool', on_error: -> (_error) { raise handler_error, 'handler boom' })
+    end
+
+    let(:shape_string) { '1x1f' }
+    let(:handler_error) { Class.new(Exception) } # rubocop:disable Lint/InheritException
+
+    it 'is warned about and does not take the reactor down', :aggregate_failures do
+      expect do
+        executor.post { raise 'boom' }
+        wait_until { executor.ready_worker_count == 1 }
+      end.to output(/error handler raised .*handler boom/).to_stderr
+
+      expect(Concurrent::Future.new(executor:) { :ok }.execute.value(1)).to eq(:ok)
+      expect(executor).to be_running
+    end
+  end
+
+  describe 'a reactor that dies' do
+    subject(:executor) { described_class.new(shape:, name: 'test-pool', on_error: -> (error) { errors << error }) }
+
+    let(:errors) { Thread::Queue.new }
+    let(:fatal_error) { Class.new(Exception) } # rubocop:disable Lint/InheritException
+
+    # Kills a reactor thread from outside with an exception, as a bug in the reactor itself would.
+    def crash_reactor(index)
+      executor
+      thread = nil
+      wait_until { thread = Thread.list.find { |t| t.name == "test-pool-reactor-#{index}" } }
+      thread.raise(fatal_error, 'reactor crashed')
+      wait_until { !thread.alive? }
+    end
+
+    context 'with other reactors alive' do
+      let(:shape_string) { '2x1f' }
+
+      it 'reports the error and sends new work only to the live reactors', :aggregate_failures do
+        crash_reactor(0)
+
+        expect(errors.pop.message).to eq('reactor crashed')
+        expect(executor).to be_running
+        expect(executor.ready_worker_count).to eq(1)
+        threads = Array.new(5) { Concurrent::Future.new(executor:) { Thread.current.name }.execute.value(1) }
+        expect(threads.uniq).to eq(['test-pool-reactor-1'])
+      end
+    end
+
+    context 'with no reactors alive' do
+      let(:shape_string) { '1x1f' }
+
+      it 'reports itself shut down and refuses work', :aggregate_failures do
+        crash_reactor(0)
+
+        expect(executor).to have_attributes(running?: false, shuttingdown?: false, shutdown?: true)
+        expect(executor.post { nil }).to be(false)
+        expect(executor.ready_worker_count).to eq(0)
+        expect(executor.wait_for_termination(1)).to be(true)
+      end
+    end
+  end
+
+  describe 'a full pool' do
+    let(:shape_string) { '1x2f' }
+
+    it 'queues up to one task per slot, then discards', :aggregate_failures do
+      started = Thread::Queue.new
+      4.times { expect(post_blocker(started)).to be(true) }
+      wait_until { started.size == 2 }
+
+      discarded = Concurrent::AtomicBoolean.new
+      expect(executor.post { discarded.make_true }).to be(false)
+
+      gates.each(&:close)
+      wait_until { started.size == 4 && executor.ready_worker_count == 2 }
+      expect(discarded).to be_false
+    end
+
+    it 'can overflow' do
+      expect(executor.can_overflow?).to be(true)
     end
   end
 
@@ -227,13 +322,15 @@ RSpec.describe GoodJob::AsyncExecutor::Executor do
       posters = Array.new(10) do |t|
         Thread.new do
           50.times do |i|
-            executor.post do
+            job = lambda do
               track_concurrency(in_flight, peak, lock) do
                 runs.compute([t, i]) { |count| (count || 0) + 1 }
                 sleep 0.001
               end
               latch.count_down
             end
+            # The pool discards tasks once every reactor is full, so posters retry like GoodJob's next poll would.
+            sleep 0.001 until executor.post(&job)
           end
         end
       end

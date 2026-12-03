@@ -22,8 +22,7 @@ module GoodJob
         @on_error = on_error
         @queue = Thread::Queue.new
         @in_flight = Concurrent::AtomicFixnum.new(0)
-        @thread = Thread.new { run }
-        @thread.name = name
+        @thread = Thread.new { run(name) }
       end
 
       # Slots not taken by a running or queued task. Negative when more tasks are queued than the reactor can start.
@@ -31,6 +30,14 @@ module GoodJob
       #: () -> Integer
       def free_slots
         @size - @in_flight.value
+      end
+
+      # Whether the reactor already has as many tasks waiting as it can run, on top of a full set running. Like
+      # GoodJob's thread pool (`max_queue` = `max_threads`, discard on overflow), a full reactor takes no more tasks.
+      #
+      #: () -> bool
+      def full?
+        @in_flight.value >= @size * 2
       end
 
       # Queues a task to run on this reactor. Never blocks, so it is safe to call from a fiber on any reactor.
@@ -61,16 +68,23 @@ module GoodJob
       end
 
       # Waits for the thread to exit, for at most `timeout` seconds (forever when nil). Nil if it is still running.
+      # A thread that died with an exception counts as exited: the error was already reported.
       #
       #: (Float | Integer | nil) -> Thread?
       def join(timeout)
         @thread.join(timeout)
+      rescue Exception # rubocop:disable Lint/RescueException
+        @thread
       end
 
     private
 
-      #: () -> void
-      def run
+      # A reactor that fails reports why and exits; the executor stops sending it work once its thread is dead.
+      #
+      #: (String) -> void
+      def run(name)
+        Thread.current.name = name
+
         Sync do |root|
           semaphore = Async::Semaphore.new(@size, parent: root)
 
@@ -78,6 +92,8 @@ module GoodJob
             start(semaphore, *job)
           end
         end
+      rescue Exception => error # rubocop:disable Lint/RescueException
+        report(error)
       end
 
       # Waits for a free slot, then starts the task in its own fiber. The slot taken at `enqueue` is released exactly
@@ -101,7 +117,8 @@ module GoodJob
         raise
       rescue Exception => error # rubocop:disable Lint/RescueException
         # An escaping error must never take the reactor down with it. concurrent-ruby's wrappers rescue only
-        # StandardError, so anything else lands here.
+        # StandardError, so anything else lands here. Rescuing every Exception, SystemExit and Interrupt included,
+        # mirrors concurrent-ruby's own `Worker#run_task`.
         report(error)
       ensure
         @in_flight.decrement
@@ -110,7 +127,8 @@ module GoodJob
       #: (Exception) -> void
       def report(task_error)
         @on_error.call(task_error)
-      rescue StandardError => error
+      rescue Exception => error # rubocop:disable Lint/RescueException
+        # A handler that raises, even a non-StandardError, must not take the reactor down either.
         warn("#{self.class}: error handler raised #{error.class}: #{error.message}")
       end
     end

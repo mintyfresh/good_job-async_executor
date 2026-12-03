@@ -39,8 +39,9 @@ module GoodJob
         end
       end
 
-      # Queues the task on the reactor with the most free slots. Never blocks, so tasks may post from their own fiber.
-      # Returns false once shutting down, as concurrent-ruby executors do.
+      # Queues the task on the live reactor with the most free slots. Never blocks, so tasks may post from their own
+      # fiber. Returns false, discarding the task, once shutting down or when every live reactor is full, as GoodJob's
+      # thread pool does with `fallback_policy: :discard`.
       #
       #: (*untyped) ?{ (*untyped) -> untyped } -> bool
       def post(*args, &task) # rubocop:disable Naming/PredicateMethod
@@ -49,10 +50,19 @@ module GoodJob
         @mutex.synchronize do
           return false if @shutting_down
 
-          reactor = @reactors.max_by(&:free_slots) #: as Reactor
+          reactor = @reactors.select(&:alive?).max_by(&:free_slots)
+          return false if reactor.nil? || reactor.full?
+
           reactor.enqueue(task, args)
         end
 
+        true
+      end
+
+      # Tasks can be discarded when every reactor is full.
+      #
+      #: () -> bool
+      def can_overflow?
         true
       end
 
@@ -61,12 +71,14 @@ module GoodJob
       #
       #: () -> Integer
       def ready_worker_count
-        @reactors.sum { |reactor| reactor.free_slots.clamp(0, nil) }
+        @reactors.select(&:alive?).sum { |reactor| reactor.free_slots.clamp(0, nil) }
       end
 
+      # False once shutting down, or once every reactor has died.
+      #
       #: () -> bool
       def running?
-        !@shutting_down
+        !@shutting_down && @reactors.any?(&:alive?)
       end
 
       #: () -> bool
@@ -74,9 +86,11 @@ module GoodJob
         @shutting_down && @reactors.any?(&:alive?)
       end
 
+      # True once every reactor has exited, whether shut down or dead, so GoodJob can restart the pool.
+      #
       #: () -> bool
       def shutdown?
-        @shutting_down && @reactors.none?(&:alive?)
+        @reactors.none?(&:alive?)
       end
 
       # Refuses new tasks and lets every accepted task, running or queued, finish.
