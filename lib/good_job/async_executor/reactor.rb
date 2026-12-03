@@ -12,6 +12,9 @@ module GoodJob
     #
     # A task counts against the reactor's slots from `enqueue` until it finishes, so a queued task and a running task
     # are never counted twice and never missed in between.
+    #
+    # It ends in up to three steps, as the executor needs: `stop` drains it, `stop_tasks` interrupts its tasks at their
+    # next yield, and `terminate` kills its thread for tasks that never yield.
     class Reactor
       # Pushed onto the queue by `stop`: the reactor starts nothing after it and exits once its tasks finish.
       STOP = Object.new.freeze
@@ -22,6 +25,10 @@ module GoodJob
         @on_error = on_error
         @queue = Thread::Queue.new
         @in_flight = Concurrent::AtomicFixnum.new(0)
+        @control = Thread::Queue.new
+        @running = [] #: Array[Fiber]
+        @running_lock = Thread::Mutex.new
+        @terminated = false
         @thread = Thread.new { run(name) }
       end
 
@@ -55,16 +62,32 @@ module GoodJob
         @queue << STOP
       end
 
-      # Stops the reactor without waiting for its tasks.
+      # Sends `Async::Stop` to every running task and starts nothing more, dropping queued tasks. A task receives the
+      # stop at its next yield, so one that never yields keeps the reactor alive until `terminate`.
       #
       #: () -> void
-      def kill
+      def stop_tasks
+        @control << :stop_tasks
+      end
+
+      # The fibers currently running a task.
+      #
+      #: () -> Array[Fiber]
+      def running_fibers
+        @running_lock.synchronize { @running.dup }
+      end
+
+      # Kills the thread, and counts the reactor as exited from now on even if the thread takes a moment to die.
+      #
+      #: () -> void
+      def terminate
+        @terminated = true
         @thread.kill
       end
 
       #: () -> bool
       def alive?
-        @thread.alive?
+        !@terminated && @thread.alive?
       end
 
       # Waits for the thread to exit, for at most `timeout` seconds (forever when nil). Nil if it is still running.
@@ -72,7 +95,7 @@ module GoodJob
       #
       #: (Float | Integer | nil) -> Thread?
       def join(timeout)
-        @thread.join(timeout)
+        @terminated ? @thread : @thread.join(timeout)
       end
 
     private
@@ -85,6 +108,9 @@ module GoodJob
 
         Sync do |root|
           semaphore = Async::Semaphore.new(@size, parent: root)
+          # Stopping the root stops every task and the loop below, wherever each is waiting. Transient, so it never
+          # keeps a drained reactor from exiting.
+          root.async(transient: true) { root.stop if @control.pop }
 
           until (job = @queue.pop).equal?(STOP)
             start(semaphore, *job)
@@ -92,6 +118,11 @@ module GoodJob
         end
       rescue Exception => error # rubocop:disable Lint/RescueException
         report(error)
+      ensure
+        # Tasks still queued when `stop_tasks` ends the loop never run. The executor refuses new tasks before it stops
+        # a reactor, so nothing is enqueued after this.
+        @in_flight.decrement(@queue.size)
+        @queue.clear
       end
 
       # Waits for a free slot, then starts the task in its own fiber. The slot taken at `enqueue` is released exactly
@@ -110,6 +141,7 @@ module GoodJob
 
       #: (Proc, Array[untyped]) -> void
       def perform(task, args)
+        @running_lock.synchronize { @running << Fiber.current }
         task.call(*args)
       rescue Async::Stop
         raise
@@ -119,6 +151,7 @@ module GoodJob
         # mirrors concurrent-ruby's own `Worker#run_task`.
         report(error)
       ensure
+        @running_lock.synchronize { @running.delete(Fiber.current) }
         @in_flight.decrement
       end
 

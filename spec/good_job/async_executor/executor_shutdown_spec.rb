@@ -1,0 +1,224 @@
+# frozen_string_literal: true
+
+require 'concurrent'
+require 'good_job/async_executor/executor'
+
+RSpec.describe GoodJob::AsyncExecutor::Executor do
+  subject(:executor) do
+    described_class.new(shape:, name: 'shutdown-pool', kill_timeout: -> { kill_timeout },
+                        on_abandon: -> (fibers) { abandoned << [Thread.current, fibers] })
+  end
+
+  let(:shape) { GoodJob::AsyncExecutor::QueueShape.parse(shape_string, default_threads: 1) }
+  let(:shape_string) { '2x3f' }
+  let(:kill_timeout) { 1 }
+  let(:abandoned) { Thread::Queue.new }
+
+  # Lets tasks stuck in a CPU loop return, so `after` can stop every reactor.
+  let(:release) { Concurrent::AtomicBoolean.new }
+
+  # Threads a spec started that must not outlive it.
+  let(:spawned) { [] }
+
+  after :each do
+    release.make_true
+    spawned.each(&:kill)
+    executor.kill
+    raise 'Executor did not terminate' unless executor.wait_for_termination(5)
+  ensure
+    Thread.list.select { |thread| thread.name&.start_with?('shutdown-pool-reactor-') }.each(&:kill)
+  end
+
+  def now
+    Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  end
+
+  # Polls until the block is truthy, failing after the timeout.
+  def wait_until(timeout: 2)
+    deadline = now + timeout
+    until yield
+      raise 'Timed out waiting for condition' if now > deadline
+
+      sleep 0.005
+    end
+  end
+
+  def reactor_thread(index)
+    Thread.list.find { |thread| thread.name == "shutdown-pool-reactor-#{index}" }
+  end
+
+  # Posts a task that spins without ever yielding until `release` is set, and returns its fiber once it is running.
+  def post_stuck_task
+    fiber = Concurrent::IVar.new
+    flag = release
+    executor.post do
+      fiber.set(Fiber.current)
+      loop { break if flag.true? }
+    end
+    fiber.value(1) || raise('stuck task did not start')
+  end
+
+  describe 'shutdown' do
+    it 'lets in-flight tasks finish and refuses new ones', :aggregate_failures do
+      finished = Thread::Queue.new
+      3.times do
+        executor.post do
+          sleep 0.2
+          finished << true
+        end
+      end
+
+      executor.shutdown
+
+      expect(executor.post { nil }).to be(false)
+      expect(executor.wait_for_termination(2)).to be(true)
+      expect(finished.size).to eq(3)
+    end
+
+    context 'with tasks queued but not started' do
+      let(:shape_string) { '1x1f' }
+
+      # concurrent-ruby's thread pool keeps handing queued tasks to its workers after `shutdown`, and stops them only
+      # once its queue is empty, so the accepted backlog still runs.
+      it 'still runs them', :aggregate_failures do
+        ran = Thread::Queue.new
+        executor.post { sleep 0.1 }
+        expect(executor.post { ran << true }).to be(true)
+
+        executor.shutdown
+
+        expect(executor.wait_for_termination(2)).to be(true)
+        expect(ran.size).to eq(1)
+      end
+    end
+  end
+
+  describe 'kill' do
+    context 'with tasks that yield' do
+      it 'stops each with Async::Stop, runs its ensure blocks and abandons nothing', :aggregate_failures do
+        stopped = Thread::Queue.new
+        cleaned = Thread::Queue.new
+        6.times do
+          executor.post do
+            sleep 10
+          rescue Async::Stop => error
+            stopped << error
+            raise
+          ensure
+            cleaned << true
+          end
+        end
+        wait_until { executor.running_fibers.size == 6 }
+
+        started_at = now
+        executor.kill
+
+        expect(now - started_at).to be < 1
+        expect(executor.wait_for_termination(1)).to be(true)
+        expect(Array.new(stopped.size) { stopped.pop }).to all(be_a(Async::Stop)).and(have_attributes(size: 6))
+        expect(cleaned.size).to eq(6)
+        expect(abandoned).to be_empty
+        expect(executor).to be_shutdown
+      end
+    end
+
+    context 'with tasks queued but not started' do
+      let(:shape_string) { '1x1f' }
+
+      it 'drops them, after shutdown too, as concurrent-ruby does', :aggregate_failures do
+        ran = Concurrent::AtomicBoolean.new
+        executor.post { sleep 10 }
+        executor.post { ran.make_true }
+        wait_until { executor.running_fibers.size == 1 }
+
+        executor.shutdown
+        executor.kill
+
+        expect(executor.wait_for_termination(1)).to be(true)
+        expect(ran).to be_false
+        expect(abandoned).to be_empty
+      end
+    end
+
+    context 'with a task stuck in a CPU loop' do
+      let(:shape_string) { '2x2f' }
+      let(:kill_timeout) { 0.3 }
+
+      it 'kills its reactor after kill_timeout and hands its fiber to on_abandon', :aggregate_failures do
+        stuck = post_stuck_task
+        cooperative = Thread::Queue.new
+        executor.post do
+          sleep 10
+        ensure
+          cooperative << true
+        end
+        wait_until { executor.running_fibers.size == 2 }
+        expect(executor.running_fibers).to include(stuck)
+
+        started_at = now
+        executor.kill
+        elapsed = now - started_at
+
+        expect(elapsed).to be_between(0.3, 0.8)
+        expect(abandoned.size).to eq(1)
+        expect(abandoned.pop(timeout: 0)).to eq([Thread.current, [stuck]])
+        expect(cooperative.size).to eq(1)
+        expect(executor.wait_for_termination(0)).to be(true)
+        expect(executor).to have_attributes(shutdown?: true, running?: false, shuttingdown?: false)
+        wait_until(timeout: 0.5) { reactor_thread(0).nil? }
+        expect(executor.running_fibers).to be_empty
+      end
+    end
+
+    context 'with an on_abandon hook that raises' do
+      subject(:executor) do
+        described_class.new(shape:, name: 'shutdown-pool', kill_timeout: -> { 0.1 },
+                            on_abandon: -> (_fibers) { raise 'hook boom' }, on_error: -> (error) { errors << error })
+      end
+
+      let(:shape_string) { '1x1f' }
+      let(:errors) { Thread::Queue.new }
+
+      it 'reports the error and still kills the reactor', :aggregate_failures do
+        post_stuck_task
+
+        executor.kill
+
+        expect(errors.pop(timeout: 0).message).to eq('hook boom')
+        expect(executor.wait_for_termination(0)).to be(true)
+      end
+    end
+
+    [nil, -1].each do |timeout|
+      context "with kill_timeout #{timeout.inspect} and a stuck task" do
+        let(:shape_string) { '1x1f' }
+        let(:kill_timeout) { timeout }
+
+        it 'waits for the task forever', :aggregate_failures do
+          post_stuck_task
+
+          killer = Thread.new { executor.kill }
+          spawned << killer
+
+          expect(killer.join(1)).to be_nil
+          expect(abandoned).to be_empty
+          expect(executor).to be_shuttingdown
+
+          release.make_true
+          expect(killer.join(1)).to eq(killer)
+          expect(executor.wait_for_termination(0)).to be(true)
+        end
+      end
+    end
+
+    it 'reads kill_timeout at kill time', :aggregate_failures do
+      reads = Concurrent::AtomicFixnum.new
+      lazy = described_class.new(shape:, name: 'lazy-pool', kill_timeout: -> { reads.increment && 1 })
+
+      expect(reads.value).to eq(0)
+      lazy.kill
+      expect(reads.value).to eq(1)
+      expect(lazy.wait_for_termination(1)).to be(true)
+    end
+  end
+end

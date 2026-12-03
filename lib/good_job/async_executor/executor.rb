@@ -22,20 +22,31 @@ module GoodJob
       #: String
       attr_reader :name
 
-      # `on_error` receives any error that escapes a task. By default it goes to `GoodJob.on_thread_error`, as an error
-      # escaping a thread pool task does.
+      # `on_error` receives any error that escapes a task or `on_abandon`. By default it goes to
+      # `GoodJob.on_thread_error`, as an error escaping a thread pool task does.
       #
-      #: (shape: QueueShape, name: String, ?on_error: (^(Exception) -> void)?) -> void
-      def initialize(shape:, name:, on_error: nil)
+      # `kill_timeout` returns, when `kill` is called, how many seconds tasks get to stop before their reactors are
+      # killed; nil or negative waits forever. `on_abandon` receives the fibers still running on each reactor about to
+      # be killed, so whatever they hold can be released.
+      #
+      # @rbs shape: QueueShape
+      # @rbs name: String
+      # @rbs on_error: (^(Exception) -> void)?
+      # @rbs kill_timeout: ^() -> (Float | Integer)?
+      # @rbs on_abandon: ^(Array[Fiber]) -> void
+      # @rbs return: void
+      def initialize(shape:, name:, on_error: nil, kill_timeout: -> {}, on_abandon: -> (_fibers) {})
         raise ArgumentError, "#{self.class} needs a fiber queue shape" unless shape.fibers?
 
         @shape = shape
         @name = name
+        @kill_timeout = kill_timeout
+        @on_abandon = on_abandon
         @mutex = Thread::Mutex.new
         @shutting_down = false
-        on_error ||= -> (error) { report_error(error) }
+        @on_error = on_error || -> (error) { report_error(error) }
         @reactors = Array.new(shape.reactors) do |index|
-          Reactor.new(name: "#{name}-reactor-#{index}", size: shape.fibers_per_reactor, on_error:)
+          Reactor.new(name: "#{name}-reactor-#{index}", size: shape.fibers_per_reactor, on_error: @on_error)
         end
       end
 
@@ -105,12 +116,28 @@ module GoodJob
         end
       end
 
-      # Refuses new tasks and stops every reactor without waiting for its tasks.
+      # Refuses new tasks, drops queued ones and stops running ones, as killing a thread pool does, but never hangs on a
+      # task that does not yield.
+      #
+      # Each running task gets `Async::Stop` at its next yield, and has until `kill_timeout` to unwind. A reactor still
+      # running after that has a task that never yields, so its thread is killed. Its fibers then never finish their
+      # `ensure` blocks in order, so `on_abandon` gets them first, from this thread, to release what they hold.
       #
       #: () -> void
       def kill
         shutdown
-        @reactors.each(&:kill)
+        @reactors.each(&:stop_tasks)
+        timeout = @kill_timeout.call
+        return if wait_for_termination(timeout&.negative? ? nil : timeout)
+
+        @reactors.select(&:alive?).each { |reactor| abandon(reactor) }
+      end
+
+      # The fibers currently running a task, across every reactor.
+      #
+      #: () -> Array[Fiber]
+      def running_fibers
+        @reactors.flat_map(&:running_fibers)
       end
 
       # Waits for every reactor to exit, for at most `timeout` seconds in all (forever when nil). True if they all did.
@@ -133,6 +160,17 @@ module GoodJob
       end
 
     private
+
+      # Hands the reactor's running fibers to `on_abandon`, then kills its thread even if the hook fails.
+      #
+      #: (Reactor) -> void
+      def abandon(reactor)
+        @on_abandon.call(reactor.running_fibers)
+      rescue StandardError => error
+        @on_error.call(error)
+      ensure
+        reactor.terminate
+      end
 
       # Reports an error that escaped a task the way GoodJob reports thread errors.
       #

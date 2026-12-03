@@ -118,6 +118,7 @@ RSpec/ExampleLength:
     - method_call
   Exclude:
     - "spec/good_job/async_executor/executor_spec.rb"
+    - "spec/good_job/async_executor/executor_shutdown_spec.rb"
 
 RSpec/HookArgument:
   EnforcedStyle: each
