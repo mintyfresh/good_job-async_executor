@@ -14,7 +14,7 @@ module GoodJob
     # are never counted twice and never missed in between.
     #
     # It ends in up to three steps, as the executor needs: `stop` drains it, `stop_tasks` interrupts its tasks at their
-    # next yield, and `terminate` kills its thread for tasks that never yield.
+    # next yield, and `abandon` kills its thread for tasks that never yield.
     class Reactor
       # Pushed onto the queue by `stop`: the reactor starts nothing after it and exits once its tasks finish.
       STOP = Object.new.freeze
@@ -28,7 +28,9 @@ module GoodJob
         @control = Thread::Queue.new
         @running = [] #: Array[Fiber]
         @running_lock = Thread::Mutex.new
-        @terminated = false
+        @abandoning = Concurrent::AtomicBoolean.new
+        # Set once the reactor counts as exited: when `run` ends, or, for an abandoned reactor, once its hook is done.
+        @exited = Concurrent::Event.new
         @thread = Thread.new { run(name) }
       end
 
@@ -63,7 +65,7 @@ module GoodJob
       end
 
       # Sends `Async::Stop` to every running task and starts nothing more, dropping queued tasks. A task receives the
-      # stop at its next yield, so one that never yields keeps the reactor alive until `terminate`.
+      # stop at its next yield, so one that never yields keeps the reactor alive until `abandon`.
       #
       #: () -> void
       def stop_tasks
@@ -77,25 +79,39 @@ module GoodJob
         @running_lock.synchronize { @running.dup }
       end
 
-      # Kills the thread, and counts the reactor as exited from now on even if the thread takes a moment to die.
+      # Kills the thread, waits up to `grace` seconds for it to die, then yields the fibers that were running a task.
       #
-      #: () -> void
-      def terminate
-        @terminated = true
-        @thread.kill
+      # The fibers are snapshotted first, since each removes itself as it unwinds. Killing the thread still runs their
+      # `ensure` blocks, with a working scheduler, so they may do IO and even resume other fibers; yielding only after
+      # the thread is dead means nothing uses what they hold while the block releases it. A thread stuck in a call
+      # that ignores `Thread#kill` is given up on after `grace`, so this never hangs. Only the first call does
+      # anything; the reactor counts as exited once the block returns.
+      #
+      #: (Float | Integer) { (Array[Fiber]) -> void } -> void
+      def abandon(grace)
+        return unless @abandoning.make_true
+
+        begin
+          fibers = running_fibers
+          @thread.kill
+          @thread.join(grace)
+          yield fibers
+        ensure
+          @exited.set
+        end
       end
 
       #: () -> bool
       def alive?
-        !@terminated && @thread.alive?
+        !@exited.set?
       end
 
-      # Waits for the thread to exit, for at most `timeout` seconds (forever when nil). Nil if it is still running.
-      # `run` rescues everything, so the thread never ends with an exception for this to re-raise.
+      # Waits for the reactor to exit, for at most `timeout` seconds (forever when nil). Nil if it is still running. An
+      # abandoned reactor exits once its fibers are handed over, even if its thread never dies.
       #
       #: (Float | Integer | nil) -> Thread?
       def join(timeout)
-        @terminated ? @thread : @thread.join(timeout)
+        @thread if @exited.wait(timeout)
       end
 
     private
@@ -121,8 +137,12 @@ module GoodJob
       ensure
         # Tasks still queued when `stop_tasks` ends the loop never run. The executor refuses new tasks before it stops
         # a reactor, so nothing is enqueued after this.
-        @in_flight.decrement(@queue.size)
-        @queue.clear
+        until @queue.empty?
+          job = @queue.pop
+          @in_flight.decrement unless job.equal?(STOP)
+        end
+        # An abandoned reactor exits only once its fibers have been handed over.
+        @exited.set unless @abandoning.true?
       end
 
       # Waits for a free slot, then starts the task in its own fiber. The slot taken at `enqueue` is released exactly

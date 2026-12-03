@@ -16,6 +16,10 @@ module GoodJob
       # concurrent-ruby's `Future` and `ScheduledTask` accept only executors that include this module.
       include Concurrent::ExecutorService
 
+      # How long a killed reactor thread gets to die, running its fibers' `ensure` blocks, before `on_abandon` runs
+      # anyway.
+      ABANDON_GRACE = 0.5
+
       #: QueueShape
       attr_reader :shape
 
@@ -120,8 +124,9 @@ module GoodJob
       # task that does not yield.
       #
       # Each running task gets `Async::Stop` at its next yield, and has until `kill_timeout` to unwind. A reactor still
-      # running after that has a task that never yields, so its thread is killed. Its fibers then never finish their
-      # `ensure` blocks in order, so `on_abandon` gets them first, from this thread, to release what they hold.
+      # running after that has a task that never yields, so its thread is killed, which runs its fibers' `ensure`
+      # blocks out of order and possibly cut short. Once the thread is dead (or after `ABANDON_GRACE`), `on_abandon`
+      # gets the fibers that were running, from this thread, to release whatever they still hold.
       #
       #: () -> void
       def kill
@@ -161,15 +166,14 @@ module GoodJob
 
     private
 
-      # Hands the reactor's running fibers to `on_abandon`, then kills its thread even if the hook fails.
+      # Kills the reactor's thread, then hands its fibers to `on_abandon`. A failing hook is reported, and the reactor
+      # still counts as exited.
       #
       #: (Reactor) -> void
       def abandon(reactor)
-        @on_abandon.call(reactor.running_fibers)
+        reactor.abandon(ABANDON_GRACE) { |fibers| @on_abandon.call(fibers) }
       rescue StandardError => error
         @on_error.call(error)
-      ensure
-        reactor.terminate
       end
 
       # Reports an error that escaped a task the way GoodJob reports thread errors.

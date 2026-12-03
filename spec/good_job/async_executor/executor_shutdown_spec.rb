@@ -48,12 +48,15 @@ RSpec.describe GoodJob::AsyncExecutor::Executor do
   end
 
   # Posts a task that spins without ever yielding until `release` is set, and returns its fiber once it is running.
-  def post_stuck_task
+  # Its `ensure` pushes onto `unwound`, if given.
+  def post_stuck_task(unwound = nil)
     fiber = Concurrent::IVar.new
     flag = release
     executor.post do
       fiber.set(Fiber.current)
       loop { break if flag.true? }
+    ensure
+      unwound&.push(true)
     end
     fiber.value(1) || raise('stuck task did not start')
   end
@@ -167,6 +170,51 @@ RSpec.describe GoodJob::AsyncExecutor::Executor do
         expect(executor).to have_attributes(shutdown?: true, running?: false, shuttingdown?: false)
         wait_until(timeout: 0.5) { reactor_thread(0).nil? }
         expect(executor.running_fibers).to be_empty
+      end
+    end
+
+    context 'with a stuck task and a hook that inspects the moment it runs' do
+      subject(:executor) do
+        described_class.new(shape:, name: 'shutdown-pool', kill_timeout: -> { 0.1 }, on_abandon: lambda { |fibers|
+          seen << { thread: reactor_thread(0), unwound: unwound.size, shutdown: executor.shutdown?, fibers: }
+        })
+      end
+
+      let(:shape_string) { '1x1f' }
+      let(:seen) { Thread::Queue.new }
+      let(:unwound) { Thread::Queue.new }
+
+      it 'runs the hook after the reactor thread died and the fiber unwound, before reporting terminated',
+         :aggregate_failures do
+        stuck = post_stuck_task(unwound)
+
+        executor.kill
+
+        expect(seen.pop(timeout: 0)).to eq(thread: nil, unwound: 1, shutdown: false, fibers: [stuck])
+        expect(executor).to be_shutdown
+      end
+    end
+
+    context 'when killed from two threads at once' do
+      subject(:executor) do
+        described_class.new(shape:, name: 'shutdown-pool', kill_timeout: -> { 0.1 }, on_abandon: lambda { |_fibers|
+          calls.increment
+          sleep 0.3
+        })
+      end
+
+      let(:shape_string) { '1x1f' }
+      let(:calls) { Concurrent::AtomicFixnum.new }
+
+      it 'abandons each reactor once', :aggregate_failures do
+        post_stuck_task
+
+        killers = Array.new(2) { Thread.new { executor.kill } }
+        spawned.concat(killers)
+
+        expect(killers.map { |killer| killer.join(2) }).to all(be_a(Thread))
+        expect(calls.value).to eq(1)
+        expect(executor.wait_for_termination(1)).to be(true)
       end
     end
 

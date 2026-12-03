@@ -146,8 +146,12 @@ contract spec.
     1. `kill` sends `Async::Stop` to every in-flight job fiber.
     2. It waits up to `GoodJob.configuration.shutdown_timeout` for them to unwind.
     3. Any reactor thread that still has running fibers is killed with `Thread#kill`.
-  - **Connections:** fibers on a killed reactor never run their `ensure` blocks, so before the pool reports itself
-    stopped, every database connection those fibers held is closed. With `active_record-async_connection_pool`, their
+  - **Connections:** `Thread#kill` does run the `ensure` blocks of a killed reactor's fibers, on the dying thread with
+    a working scheduler, but out of order and possibly cut short (a yield inside a cancelled fiber's `ensure`
+    re-raises the cancel), and they may check out or reconnect a session while unwinding. So `kill` snapshots the
+    reactor's running fibers, kills the thread, waits a short bounded grace for it to die, and only then, before the
+    pool reports itself stopped, closes every database connection those fibers still hold. Nothing uses those
+    connections concurrently by then. With `active_record-async_connection_pool`, their
     raw entries are dropped; without it, their leased adapters are disconnected and removed from the pool. Closing the
     session makes Postgres release that session's advisory locks and roll back any open transaction, so no job stays
     locked.
