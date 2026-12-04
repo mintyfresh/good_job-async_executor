@@ -229,7 +229,8 @@ Tests:
     4.23 is the floor because it added the instance registry (`register_instance`) that the fiber scheduler calls;
     4.20 to 4.22 lack it. *(Claude's call.)*
   - `async` (>= 2);
-  - `activesupport >= 8.1`, for fiber isolation.
+  - `activesupport >= 8.1, < 8.2`, for fiber isolation; bounded above because the gem relies on Rails internals
+    marked `:nodoc:` (`IsolatedExecutionState`, the reloader's `active_key`, `ShareLock#raw_state`).
 - Layout, RuboCop, CI shape and inline RBS style follow the user's other gems and
   `active_record-async_connection_pool`. System tools come from `.mise.toml`.
 - Postgres only, because GoodJob is Postgres-only. The test database runs in a Docker container for this gem, on its
