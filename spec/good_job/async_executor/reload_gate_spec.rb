@@ -268,6 +268,26 @@ RSpec.describe GoodJob::AsyncExecutor::ReloadGate do
         expect(unloadable?).to be(true)
       end
     end
+
+    context 'when an in-flight task never yields and kill_timeout is negative' do
+      let(:shape_string) { '1x2f' }
+      let(:kill_timeout) { -1 }
+
+      before { stub_const('GoodJob::AsyncExecutor::Executor::DEFAULT_KILL_GRACE', 0.3) }
+
+      it 'still replaces its reactor, after twice DEFAULT_KILL_GRACE', :aggregate_failures do
+        spinner = post_spinner
+
+        pending.make_true
+        resumed = Concurrent::IVar.new
+        started_at = now
+        executor.post { resumed.set(now) }
+
+        expect(resumed.value(3)).not_to be_nil
+        expect(resumed.value - started_at).to be_between(0.6, 1.4)
+        expect(abandoned.pop(timeout: 0)).to eq([spinner])
+      end
+    end
   end
 
   describe 'failures around a reload' do

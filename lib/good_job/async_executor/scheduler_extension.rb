@@ -70,7 +70,7 @@ module GoodJob
         instrument('scheduler_create_pool', payload) do
           @timer_set = GoodJob::Scheduler::TimerSet.new
           @executor = Executor.new(shape:, name: @name,
-                                   kill_timeout: -> { GoodJob.configuration.shutdown_timeout },
+                                   kill_timeout: -> { capsule_configuration.shutdown_timeout },
                                    on_abandon: ConnectionCleanup.method(:release),
                                    reload_gate: (ReloadGate if ReloadGate.enabled?))
         end
@@ -135,9 +135,17 @@ module GoodJob
       #
       #: () -> Symbol?
       def lock_strategy
-        capsule = performer.instance_variable_get(:@capsule)
-        configuration = capsule.respond_to?(:configuration) ? capsule.configuration : GoodJob.configuration
+        configuration = capsule_configuration
         configuration.respond_to?(:lock_strategy) ? configuration.lock_strategy : :advisory
+      end
+
+      # The configuration of the capsule this scheduler's performer works for, as GoodJob's performer reads it, or the
+      # global one for a performer without a capsule.
+      #
+      #: () -> GoodJob::Configuration
+      def capsule_configuration
+        capsule = performer.instance_variable_get(:@capsule)
+        capsule.respond_to?(:configuration) ? capsule.configuration : GoodJob.configuration
       end
     end
   end

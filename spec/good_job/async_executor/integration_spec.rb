@@ -223,6 +223,25 @@ RSpec.describe 'GoodJob with fiber queue groups' do
     end
   end
 
+  describe 'the kill grace' do
+    # The global configuration says 30s; the capsule's own says 0.3s, and that is the one its schedulers use.
+    it "comes from the capsule's own shutdown_timeout, not the global one" do
+      good_job_configuration(shutdown_timeout: 30)
+      capsule = GoodJob::Capsule.new(
+        configuration: GoodJob::Configuration.new({ execution_mode: :async, enable_cron: false, poll_interval: 1,
+                                                    queues: 'io:5f', shutdown_timeout: 0.3, lock_strategy: :skiplocked, })
+      )
+      capsule.start
+      StuckJob.perform_later(4243)
+      wait_until { JobLog.of(:stuck).any? }
+
+      started = now
+      capsule.shutdown(timeout: 0)
+
+      expect(now - started).to be < 2
+    end
+  end
+
   describe 'restarting after a kill escalation' do
     it 'runs new jobs and leaves no lock held by the killed job' do
       start_capsule(queues: 'io:20f', shutdown_timeout: 0.5, lock_strategy: :advisory)

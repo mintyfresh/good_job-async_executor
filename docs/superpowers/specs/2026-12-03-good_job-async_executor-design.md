@@ -144,7 +144,11 @@ contract spec.
     or a non-yielding C call would block shutdown forever.
   - The sequence:
     1. `kill` sends `Async::Stop` to every in-flight job fiber.
-    2. It waits up to `GoodJob.configuration.shutdown_timeout` for them to unwind.
+    2. It waits up to the kill grace for them to unwind: the `shutdown_timeout` of the capsule the pool belongs to
+       (the same configuration GoodJob's performer reads its lock strategy from), or, when that is negative or nil, a
+       fixed 5s (`Executor::DEFAULT_KILL_GRACE`). *(Decided by the user: kill never hangs. This overrides the earlier
+       plan that a negative timeout waits forever; GoodJob's default `shutdown_timeout` is -1, and GoodJob calls
+       `kill` whenever its caller passes a non-negative timeout, so waiting forever there would hang.)*
     3. Any reactor thread that still has running fibers is killed with `Thread#kill`.
   - **Connections:** `Thread#kill` does run the `ensure` blocks of a killed reactor's fibers, on the dying thread with
     a working scheduler, but out of order and possibly cut short (a yield inside a cancelled fiber's `ensure`
@@ -187,8 +191,8 @@ Only active when `config.enable_reloading` is on. In production the reload lock 
    another thread is waiting to unload. If either is true, it stops starting new jobs; queued tasks wait.
 3. **Reloading.** When the reactor's in-flight count reaches zero, it releases the lock and the reload runs, either by
    the reactor itself or by whoever was waiting. Then it resumes starting jobs on the new code.
-4. **Drain timeout.** If in-flight jobs haven't finished within `GoodJob.configuration.shutdown_timeout` of the drain
-   starting, the reactor stops them as `kill` does (`Async::Stop`, then the escalation above, including closing their
+4. **Drain timeout.** If in-flight jobs haven't finished the kill grace (the capsule's `shutdown_timeout`, or 5s
+   when it is negative or nil) of the drain starting, the reactor stops them as `kill` does (`Async::Stop`, then the escalation above, including closing their
    connections), so a job stuck in an infinite loop can't block reloading forever. The interrupted jobs are retried
    after the reload, on the new code.
 

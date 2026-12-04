@@ -27,6 +27,10 @@ module GoodJob
       # Without an evented file watcher each check scans the app's files, and reactors already check before each task.
       PENDING_CHECK_INTERVAL = 0.5
 
+      # The grace `kill` and a stuck reload drain use when `kill_timeout` is nil or negative (GoodJob's default
+      # `shutdown_timeout` of -1 means "wait forever"), so a task that never yields can never hang either.
+      DEFAULT_KILL_GRACE = 5
+
       #: QueueShape
       attr_reader :shape
 
@@ -37,8 +41,8 @@ module GoodJob
       # `GoodJob.on_thread_error`, as an error escaping a thread pool task does.
       #
       # `kill_timeout` returns, when `kill` is called, how many seconds tasks get to stop before their reactors are
-      # killed; nil or negative waits forever. `on_abandon` receives the fibers still running on each reactor about to
-      # be killed, so whatever they hold can be released.
+      # killed; nil or negative means `DEFAULT_KILL_GRACE`. `on_abandon` receives the fibers still running on each
+      # reactor about to be killed, so whatever they hold can be released.
       #
       # `reload_gate` (`ReloadGate`, in development) makes reactors hold the reload lock and drain for reloads. A drain
       # that outlasts `kill_timeout` stops its tasks as `kill` does: `Async::Stop` once `kill_timeout` has passed, then,
@@ -147,8 +151,7 @@ module GoodJob
       def kill
         shutdown
         @reactors.each(&:stop_tasks)
-        timeout = @kill_timeout.call
-        return if wait_for_termination(timeout&.negative? ? nil : timeout)
+        return if wait_for_termination(kill_grace)
 
         @reactors.select(&:alive?).each { |reactor| abandon(reactor) }
       end
@@ -180,6 +183,14 @@ module GoodJob
       end
 
     private
+
+      # `kill_timeout`, or `DEFAULT_KILL_GRACE` when it is nil or negative.
+      #
+      #: () -> (Float | Integer)
+      def kill_grace
+        timeout = @kill_timeout.call
+        timeout.nil? || timeout.negative? ? DEFAULT_KILL_GRACE : timeout
+      end
 
       #: (Integer) -> Reactor
       def build_reactor(index)
@@ -217,8 +228,7 @@ module GoodJob
         since = reactor.draining_since
         return begin_drain_if_pending(reactor, index) if since.nil?
 
-        timeout = @kill_timeout.call
-        return if timeout.nil? || timeout.negative?
+        timeout = kill_grace
         # Read in this order, so a task started after the drain ended is never taken for one of the drain's.
         return unless reactor.busy? && reactor.draining_since == since
 

@@ -140,8 +140,15 @@ sends `Async::Stop` (so jobs run their `ensure` blocks) and waits up to `shutdow
 after that are killed, and the database connections of their fibers are closed, so a killed job's advisory locks are
 released and its transactions roll back. Postgres sees the session end either way.
 
+The kill never hangs. Its grace is the `shutdown_timeout` of the capsule the pool belongs to; when that is negative
+(GoodJob's default of -1, "wait forever") or unset, the grace is 5 seconds instead
+(`GoodJob::AsyncExecutor::Executor::DEFAULT_KILL_GRACE`).
+
 - GoodJob itself waits `shutdown_timeout` before it kills, so a stuck job can hold up shutdown for about twice
   `shutdown_timeout`. Size your orchestrator's termination grace period accordingly.
+- With the default `shutdown_timeout` of -1, `GoodJob.shutdown` waits for jobs forever and never kills, as on threads.
+  Only a caller that passes a timeout (`GoodJob.shutdown(timeout: 0)`, `GoodJob.restart(timeout: 0)`) makes GoodJob
+  kill, and then a stuck job gets the 5 second grace before its reactor is killed.
 - After a hard kill under `:skiplocked` or `:hybrid`, the killed jobs come back only after the process has exited and
   about five minutes have passed. That is GoodJob's behaviour, and it is the same on threads.
 - GoodJob 4.24.1: `GoodJob.restart(timeout: positive)` raises. Call `GoodJob.shutdown` and then `GoodJob.restart`.
@@ -153,8 +160,9 @@ from inside one fiber while others on its reactor thread are mid-job. Fiber pool
 instead: a reactor holds it while it has jobs running, and only the reactor reloads.
 
 When code changes, each reactor stops starting jobs, drains the ones in flight, and then the reload runs and the
-reactor resumes on the new code. The drain is bounded by `shutdown_timeout`: after that long, jobs
-still running get `Async::Stop`, and after another `shutdown_timeout` the reactor is replaced (as on kill).
+reactor resumes on the new code. The drain is bounded by the kill grace (`shutdown_timeout`, or 5 seconds when it is
+negative): after that long, jobs still running get `Async::Stop`, and after another grace the reactor is replaced (as
+on kill).
 Interrupted jobs are retried on the reloaded code. Each drain is instrumented as `reload_drain.good_job`.
 
 - A job that never yields delays noticing the change: the reload check stats each watched file, and each stat waits

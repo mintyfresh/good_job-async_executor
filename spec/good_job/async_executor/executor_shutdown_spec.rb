@@ -237,25 +237,38 @@ RSpec.describe GoodJob::AsyncExecutor::Executor do
       end
     end
 
-    [nil, -1].each do |timeout|
-      context "with kill_timeout #{timeout.inspect} and a stuck task" do
-        let(:shape_string) { '1x1f' }
-        let(:kill_timeout) { timeout }
+    # GoodJob's default shutdown_timeout is -1 ("wait forever"), but kill never hangs.
+    context 'with kill_timeout -1 and a stuck task' do
+      let(:shape_string) { '1x1f' }
+      let(:kill_timeout) { -1 }
 
-        it 'waits for the task forever', :aggregate_failures do
-          post_stuck_task
+      it 'kills the reactor after DEFAULT_KILL_GRACE instead of waiting forever', :aggregate_failures do
+        stuck = post_stuck_task
 
-          killer = Thread.new { executor.kill }
-          spawned << killer
+        started_at = now
+        executor.kill
+        elapsed = now - started_at
 
-          expect(killer.join(1)).to be_nil
-          expect(abandoned).to be_empty
-          expect(executor).to be_shuttingdown
+        expect(elapsed).to be_between(described_class::DEFAULT_KILL_GRACE, described_class::DEFAULT_KILL_GRACE + 1)
+        expect(abandoned.pop(timeout: 0)).to eq([Thread.current, [stuck]])
+        expect(executor.wait_for_termination(0)).to be(true)
+      end
+    end
 
-          release.make_true
-          expect(killer.join(1)).to eq(killer)
-          expect(executor.wait_for_termination(0)).to be(true)
-        end
+    context 'with kill_timeout nil and a stuck task' do
+      let(:shape_string) { '1x1f' }
+      let(:kill_timeout) { nil }
+
+      before { stub_const("#{described_class}::DEFAULT_KILL_GRACE", 0.3) }
+
+      it 'kills the reactor after DEFAULT_KILL_GRACE', :aggregate_failures do
+        stuck = post_stuck_task
+
+        started_at = now
+        executor.kill
+
+        expect(now - started_at).to be_between(0.3, 1)
+        expect(abandoned.pop(timeout: 0)).to eq([Thread.current, [stuck]])
       end
     end
 
