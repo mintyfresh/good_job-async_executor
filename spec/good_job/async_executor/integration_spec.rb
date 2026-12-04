@@ -246,6 +246,42 @@ RSpec.describe 'GoodJob with fiber queue groups' do
   # A forking server (Puma's preload_app! in cluster mode) forks after GoodJob started. GoodJob's own notifier does not
   # survive a fork (apps shut GoodJob down before forking), but a fiber scheduler must not be what hangs a restart.
   describe 'in a forked child' do
+    # The child enqueues in-process, as a forked web worker would, so GoodJob's own `create_thread` posts the job. So
+    # that the parent cannot take the job first, its poller (which polls once on start) and notifier are stopped, and
+    # its schedulers left idle but running, before the fork.
+    it 'runs a job enqueued there on a fiber pool without any restart' do
+      capsule = start_capsule(queues: 'default:2;io:5f', lock_strategy: :skiplocked)
+      %i[@poller @notifier].each { |component| capsule.instance_variable_get(component).shutdown(timeout: 5) }
+      schedulers = capsule.instance_variable_get(:@multi_scheduler).schedulers
+      wait_until { schedulers.all? { |scheduler| scheduler.stats[:active_threads].zero? } }
+      reader, writer = IO.pipe
+      pid = fork do
+        reader.close
+        io_scheduler = capsule.instance_variable_get(:@multi_scheduler).schedulers.find(&:fiber_pool?)
+        GoodJob::Adapter.new(execution_mode: :async_all, _capsule: capsule).enqueue(SleepJob.new(0))
+        wait_until(timeout: 10) { JobLog.of(:sleep).any? }
+        result = { thread: JobLog.of(:sleep).first[:thread] }
+        io_scheduler.shutdown(timeout: 5)
+        writer.write(Marshal.dump(result.merge(shutdown: io_scheduler.shutdown?)))
+      rescue Exception => error # rubocop:disable Lint/RescueException
+        writer.write(Marshal.dump(error: "#{error.class}: #{error.message}"))
+      ensure
+        writer.close
+        exit!(0)
+      end
+      writer.close
+      raise 'child hung' unless reader.wait_readable(20)
+
+      result = Marshal.load(reader.read) # rubocop:disable Security/MarshalLoad
+      expect(result).to match(thread: include('-reactor-'), shutdown: true)
+    ensure
+      if pid
+        Process.kill('KILL', pid) unless Process.wait(pid, Process::WNOHANG)
+        Process.wait(pid) rescue nil # rubocop:disable Style/RescueModifier
+      end
+      reader&.close
+    end
+
     it 'restarts a fiber scheduler without hanging, which then takes work' do
       configuration = good_job_configuration(queues: 'io:5f', lock_strategy: :skiplocked)
       scheduler = GoodJob::MultiScheduler.from_configuration(configuration,

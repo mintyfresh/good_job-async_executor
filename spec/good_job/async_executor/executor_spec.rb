@@ -429,9 +429,9 @@ RSpec.describe GoodJob::AsyncExecutor::Executor do
     end
   end
 
-  # A forking server (Puma's preload_app!) forks after GoodJob started. Only the forking thread survives in the child,
-  # so the executor treats its reactors there as exited, and builds fresh ones on the next post, as concurrent-ruby's
-  # thread pool does.
+  # A forking server (Puma's preload_app!) forks after GoodJob started. Only the forking thread survives in the child.
+  # As concurrent-ruby's thread pool does, an executor running at the fork keeps running there, with fresh reactors
+  # from the first post, while one shut down, or shutting down, at the fork counts as terminated.
   describe 'in a forked child' do
     # Runs the block in a forked child and returns what it returned, or raises if the child hangs.
     def in_child(timeout: 10)
@@ -457,38 +457,101 @@ RSpec.describe GoodJob::AsyncExecutor::Executor do
       reader&.close
     end
 
-    it 'reports its reactors exited, terminates at once, and runs tasks again on the next post', :aggregate_failures do
-      started = Thread::Queue.new
-      post_blocker(started)
-      wait_until { started.size == 1 }
-
-      states = in_child do
-        before = { running: executor.running?, shutdown: executor.shutdown?, ready: executor.ready_worker_count }
-        ran = Concurrent::Event.new
-        posted = executor.post { ran.set }
-        after = { posted:, ran: ran.wait(2), running: executor.running?, ready: executor.ready_worker_count }
-        executor.shutdown
-        { before:, after:, terminated: executor.wait_for_termination(2) }
-      end
-
-      expect(states).to eq(before: { running: false, shutdown: true, ready: 0 },
-                           after: { posted: true, ran: true, running: true, ready: 6 },
-                           terminated: true)
+    # The lifecycle predicates, as GoodJob's scheduler reads them.
+    def lifecycle
+      { running: executor.running?, shuttingdown: executor.shuttingdown?, shutdown: executor.shutdown? }
     end
 
-    it 'shuts down and kills at once without rebuilding anything', :aggregate_failures do
-      started = Thread::Queue.new
-      post_blocker(started)
-      wait_until { started.size == 1 }
+    # The names of the live reactor threads, once every thread has named itself.
+    def reactor_threads
+      wait_until { (Thread.list - [Thread.current]).none? { |thread| thread.name.nil? } }
+      Thread.list.filter_map { |thread| thread.name if thread.name&.start_with?('test-pool-reactor-') }.sort
+    end
 
-      states = in_child do
-        executor.shutdown
-        terminated = executor.wait_for_termination(2)
-        executor.kill
-        { terminated:, posted: executor.post { nil }, shutdown: executor.shutdown?, threads: Thread.list.size }
+    context 'when it was running' do
+      before :each do
+        started = Thread::Queue.new
+        post_blocker(started)
+        wait_until { started.size == 1 }
       end
 
-      expect(states).to eq(terminated: true, posted: false, shutdown: true, threads: 1)
+      it 'keeps running on fresh reactors, started on first use, and runs tasks there', :aggregate_failures do
+        states = in_child do
+          before = { **lifecycle, ready: executor.ready_worker_count, fibers: executor.running_fibers.size,
+                     threads: Thread.list.size, }
+          ran = Concurrent::Event.new
+          ran_on = nil
+          posted = executor.post do
+            ran_on = Thread.current.name
+            ran.set
+          end
+          ran.wait(2)
+          wait_until { executor.ready_worker_count == 6 }
+          after = { posted:, ran_on:, **lifecycle, ready: executor.ready_worker_count,
+                    reactor_threads:, }
+          executor.shutdown
+          { before:, after:, terminated: executor.wait_for_termination(2), **lifecycle }
+        end
+
+        expect(states).to match(
+          before: { running: true, shuttingdown: false, shutdown: false, ready: 6, fibers: 0, threads: 3 },
+          after: { posted: true, ran_on: match(/\Atest-pool-reactor-\d\z/), running: true, shuttingdown: false,
+                   shutdown: false, ready: 6, reactor_threads: %w[test-pool-reactor-0 test-pool-reactor-1], },
+          terminated: true, running: false, shuttingdown: false, shutdown: true
+        )
+      end
+
+      it 'shuts down and kills at once without rebuilding anything', :aggregate_failures do
+        states = in_child do
+          executor.shutdown
+          shut = lifecycle
+          terminated = executor.wait_for_termination(0)
+          started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          executor.kill
+          killed_in = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+          { shut:, terminated:, killed_quickly: killed_in < 0.5, posted: executor.post { nil },
+            threads: Thread.list.size, }
+        end
+
+        expect(states).to eq(shut: { running: false, shuttingdown: false, shutdown: true }, terminated: true,
+                             killed_quickly: true, posted: false, threads: 1)
+      end
+    end
+
+    context 'when it was shut down' do
+      before :each do
+        executor.shutdown
+        executor.wait_for_termination(2)
+      end
+
+      it 'stays shut down and takes no tasks', :aggregate_failures do
+        states = in_child do
+          { **lifecycle, posted: executor.post { nil }, terminated: executor.wait_for_termination(0),
+            threads: Thread.list.size, }
+        end
+
+        expect(states).to eq(running: false, shuttingdown: false, shutdown: true, posted: false, terminated: true,
+                             threads: 1)
+      end
+    end
+
+    context 'when it was shutting down' do
+      before :each do
+        started = Thread::Queue.new
+        post_blocker(started)
+        wait_until { started.size == 1 }
+        executor.shutdown
+      end
+
+      it 'counts as terminated and takes no tasks', :aggregate_failures do
+        states = in_child do
+          { **lifecycle, terminated: executor.wait_for_termination(0), fibers: executor.running_fibers,
+            posted: executor.post { nil }, threads: Thread.list.size, }
+        end
+
+        expect(states).to eq(running: false, shuttingdown: false, shutdown: true, terminated: true, fibers: [],
+                             posted: false, threads: 1)
+      end
     end
   end
 end

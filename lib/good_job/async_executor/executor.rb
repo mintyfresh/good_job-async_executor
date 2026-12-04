@@ -12,7 +12,8 @@ module GoodJob
     #
     # Duck-types what GoodJob's `Scheduler` and concurrent-ruby's `Future`, `ScheduledTask` and `TimerSet` use: `post`
     # and its lifecycle (`running?`, `shuttingdown?`, `shutdown?`, `shutdown`, `kill`, `wait_for_termination`) plus
-    # `ready_worker_count`.
+    # `ready_worker_count`. In a forked child each of these first sets the executor up for the child's process (see
+    # `reset_if_forked`).
     class Executor
       # concurrent-ruby's `Future` and `ScheduledTask` accept only executors that include this module.
       include Concurrent::ExecutorService
@@ -85,9 +86,9 @@ module GoodJob
         raise ArgumentError, 'no block given' unless task
 
         @mutex.synchronize do
+          reset_if_forked!(rebuild: true)
           return false if @shutting_down
 
-          start_reactors if @pid != ::Process.pid
           reactor = @reactors.select(&:alive?).max_by(&:free_slots)
           return false if reactor.nil? || reactor.full?
 
@@ -109,6 +110,7 @@ module GoodJob
       #
       #: () -> Integer
       def ready_worker_count
+        reset_if_forked
         @reactors.select(&:alive?).sum { |reactor| reactor.free_slots.clamp(0, nil) }
       end
 
@@ -116,11 +118,13 @@ module GoodJob
       #
       #: () -> bool
       def running?
+        reset_if_forked
         !@shutting_down && @reactors.any?(&:alive?)
       end
 
       #: () -> bool
       def shuttingdown?
+        reset_if_forked
         @shutting_down && @reactors.any?(&:alive?)
       end
 
@@ -128,6 +132,7 @@ module GoodJob
       #
       #: () -> bool
       def shutdown?
+        reset_if_forked
         @reactors.none?(&:alive?)
       end
 
@@ -136,6 +141,8 @@ module GoodJob
       #: () -> void
       def shutdown
         @mutex.synchronize do
+          # A child shutting down before using the executor has nothing to stop, so builds nothing.
+          reset_if_forked!(rebuild: false)
           next if @shutting_down
 
           @shutting_down = true
@@ -164,6 +171,7 @@ module GoodJob
       #
       #: () -> Array[Fiber]
       def running_fibers
+        reset_if_forked
         @reactors.flat_map(&:running_fibers)
       end
 
@@ -171,6 +179,7 @@ module GoodJob
       #
       #: (?(Float | Integer)?) -> bool
       def wait_for_termination(timeout = nil)
+        reset_if_forked
         deadline = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC) + timeout if timeout
 
         remaining = -> { deadline && [deadline - ::Process.clock_gettime(::Process::CLOCK_MONOTONIC), 0].max }
@@ -188,16 +197,40 @@ module GoodJob
 
     private
 
-      # Builds every reactor, and the watchdog with a reload gate, for this process. In a forked child (see
-      # `Reactor#forked?`) the parent's reactors count as exited, and the first post starts fresh ones, as
-      # concurrent-ruby's thread pool starts fresh workers after a fork.
+      # Builds every reactor, and the watchdog with a reload gate, for this process.
       #
       #: () -> void
       def start_reactors
-        @pid = ::Process.pid
         @reactors = Array.new(shape.reactors) { |index| build_reactor(index) }
         @watch_stop = Concurrent::Event.new
         @watchdog = (Thread.new { watch } if @reload_gate)
+        @pid = ::Process.pid
+      end
+
+      # A forked child has none of its parent's reactor or watchdog threads (see `Reactor#forked?`). As
+      # concurrent-ruby's thread pool resets itself after a fork, the first use of the executor in a child sets it up
+      # for this process: running at the fork, it starts fresh reactors; shut down or shutting down, it counts as
+      # terminated. The parent's queued tasks, and everything its reactor threads held, are left behind.
+      #
+      #: () -> void
+      def reset_if_forked
+        return if @pid == ::Process.pid
+
+        @mutex.synchronize { reset_if_forked!(rebuild: true) }
+      end
+
+      # `reset_if_forked`, holding the mutex. Without `rebuild`, a running executor is left with no reactors, for
+      # `shutdown` to mark shut down.
+      #
+      #: (rebuild: bool) -> void
+      def reset_if_forked!(rebuild:)
+        return if @pid == ::Process.pid
+        return start_reactors if rebuild && !@shutting_down
+
+        @reactors = []
+        @watch_stop = Concurrent::Event.new
+        @watchdog = nil
+        @pid = ::Process.pid
       end
 
       # Abandons every reactor still running. One reloading goes last, after up to another `grace` for its reload: one

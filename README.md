@@ -184,9 +184,12 @@ In production (`enable_reloading` off) the reload lock is never touched.
 - `:async` and `:async_server`: under Falcon the web server is detected when Rails boots during `config.ru` loading. In
   any other setup (a different server, a rake task, a console) use `:async_all`.
 - `:inline` runs jobs in the calling process and ignores the suffix.
-- Forking servers (Puma cluster mode with `preload_app!`): in a forked child a fiber pool's reactors count as exited,
-  so restarting GoodJob there never hangs on them, and the next job posted starts fresh reactors. Shut GoodJob down
-  before forking as usual (GoodJob's own notifier does not survive a fork).
+- Forking servers (Puma cluster mode with `preload_app!`): a fiber pool keeps working in a forked child, as GoodJob's
+  thread pools do. A pool running at the fork still counts as running there and starts fresh reactors on first use,
+  leaving behind the parent's queued jobs and whatever its reactor threads held; one shut down, or shutting down, at
+  the fork counts as shut down. Shutting a pool down or restarting it in the child never waits on the parent's
+  reactors. GoodJob's own advice to shut it down before forking still applies: its notifier and poller do not survive
+  a fork.
 
 ## Notifications and stats
 

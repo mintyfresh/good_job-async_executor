@@ -173,6 +173,37 @@ RSpec.describe GoodJob::AsyncExecutor::ReloadGate do
       drainer&.join(1)
       reader&.close
     end
+
+    it 'keeps a running executor running, with a fresh watchdog', :aggregate_failures do
+      executor
+      watchdog = -> { Thread.list.find { |thread| thread.name == 'gate-pool-reload-watch' } }
+      reader, writer = IO.pipe
+      pid = fork do
+        reader.close
+        running = executor.running?
+        ran = Concurrent::Event.new
+        executor.post { ran.set }
+        wait_until { watchdog.call }
+        result = { running:, ran: ran.wait(2), watchdog: watchdog.call.alive? }
+        executor.shutdown
+        writer.write(Marshal.dump(result.merge(terminated: executor.wait_for_termination(2))))
+      rescue Exception => error # rubocop:disable Lint/RescueException
+        writer.write(Marshal.dump("#{error.class}: #{error.message}"))
+      ensure
+        writer.close
+        exit!(0)
+      end
+      writer.close
+      raise 'child hung' unless reader.wait_readable(10)
+
+      expect(Marshal.load(reader.read)).to eq(running: true, ran: true, watchdog: true, terminated: true) # rubocop:disable Security/MarshalLoad
+    ensure
+      if pid
+        Process.kill('KILL', pid) unless Process.wait(pid, Process::WNOHANG)
+        Process.wait(pid) rescue nil # rubocop:disable Style/RescueModifier
+      end
+      reader&.close
+    end
   end
 
   describe 'draining' do
