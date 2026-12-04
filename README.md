@@ -1,0 +1,236 @@
+# GoodJob::AsyncExecutor
+
+Runs chosen GoodJob queue groups as fibers on a few reactor threads, so I/O-bound jobs (HTTP calls, embeddings, slow
+APIs) can run at hundreds of concurrent jobs without hundreds of threads. For Rails apps on GoodJob.
+
+Requires:
+
+- Ruby >= 3.3
+- good_job >= 4.23, < 5 (4.20 to 4.22 lack APIs this gem uses)
+- activesupport >= 8.1
+- async >= 2
+- PostgreSQL (GoodJob is Postgres-only)
+
+## Why?
+
+GoodJob runs each job on a thread, so concurrency costs threads. A job that mostly waits on the network holds a thread
+(and its memory) the whole time. A fiber is much cheaper, and while it waits the reactor thread runs other fibers.
+
+This gem lets a queue group opt in with a fiber count in GoodJob's queue string. Everything else about GoodJob
+(polling, the notifier, retries, the dashboard, shutdown) is unchanged. Queue groups without a fiber suffix run on
+threads as before.
+
+## Installation
+
+Add this line to your application's Gemfile:
+
+```ruby
+gem 'good_job-async_executor'
+```
+
+And then execute:
+
+```bash
+$ bundle
+```
+
+Set the isolation level to `:fiber`, and give a queue group a fiber count:
+
+```ruby
+# config/application.rb
+config.active_support.isolation_level = :fiber
+config.good_job.queues = 'default:5;io:500f'
+```
+
+Each job keeps its state (ActiveRecord leases, `ActiveSupport::CurrentAttributes`, GoodJob's own bookkeeping) in Rails'
+isolated execution state. Under the default `:thread` isolation, fibers on one reactor thread would share it. So a
+scheduler that runs fibers raises `GoodJob::AsyncExecutor::IsolationError` when it is created unless the level is
+`:fiber`.
+
+### Queue syntax
+
+The count after the queue name is GoodJob's own syntax, extended:
+
+| Queues             | Meaning                                                              |
+|--------------------|----------------------------------------------------------------------|
+| `io:5`             | 5 threads (unchanged)                                                |
+| `io:500f`          | 500 fibers on one reactor thread                                     |
+| `io:5x100f`        | 100 fibers on each of 5 reactor threads (500 in all)                 |
+| `default:5;io:50f` | segments are independent: `default` on threads, `io` on fibers       |
+
+```bash
+$ GOOD_JOB_QUEUES='default:5;io:500f' bundle exec good_job start
+$ bundle exec good_job start --queues='io:5x100f'
+```
+
+A count without a suffix is a thread count. An invalid count (`0f`, `0x10f`, `5x0f`, `f`, `io:abc`) raises `ArgumentError` at boot. That includes thread-only apps:
+stock GoodJob silently read counts such as `io:abc` or `io:5.5` with `to_i`, and this gem raises instead.
+
+A fiber suffix is only accepted in the queue string. `GOOD_JOB_THREADS`, `GOOD_JOB_MAX_THREADS`, `--threads`,
+`--max-threads` and `config.good_job.max_threads` raise `ArgumentError` when given one (`100f`, `5x100f`, in either
+case), since GoodJob would read them with `to_i`.
+
+**Without this gem loaded, GoodJob reads `io:500f` as 500 threads and `io:5x100f` as 5 threads.** Keep the gem in every
+process that reads the queue string, or an app that deploys the setting before the gem will start hundreds of threads.
+
+### Choosing `Mf` or `NxMf`
+
+The reactors are plain threads, so the GVL still lets only one of them run Ruby at a time. Fibers help when jobs wait,
+not when they compute.
+
+- `Mf` (one reactor) is right for purely I/O-bound jobs that always yield. It is the cheapest option.
+- `NxMf` (several reactors) contains the damage from CPU-heavy or non-yielding jobs. A job that holds its reactor
+  stalls only that reactor's fibers, and the others keep going. It also lets more than one reactor handle the
+  connection and parsing work that jobs do between waits.
+
+Fibers are spread over reactors by free capacity, so `5x100f` behaves like one pool of 500.
+
+## Database connections
+
+Every fiber that queries takes an ActiveRecord connection lease for as long as its job runs (and for as long as any
+sticky lease, such as `lease_connection`, lives). 500 fibers that query can need 500 connections. Size the
+database's `max_connections` and the ActiveRecord pool for the number of jobs in flight, or run fewer fibers. GoodJob's
+own warning about the pool being smaller than its thread count counts fibers as threads.
+
+### With active_record-async_connection_pool
+
+The better fit is [active_record-async_connection_pool](https://github.com/mintyfresh/active_record-async_connection_pool),
+which lets fibers share a small pool of physical connections. Enable `raw_pool` for the database:
+
+```yaml
+# config/database.yml
+production:
+  adapter: postgresql
+  database: app_production
+  raw_pool: true
+  max_raw_connections: 11
+```
+
+With it, 500 fibers can share a handful of connections, and a fiber holds one only while it runs a statement or has a
+transaction open. Use it with `lock_strategy = :skiplocked` (see below), so jobs hold no session in between.
+
+Sizing notes:
+
+- GoodJob's notifier keeps a `LISTEN` session open, which pins one raw connection for the life of the process. Set
+  `max_raw_connections` to the number of connections your jobs need at once, plus 1.
+- The first wave of new adapters loads ActiveRecord's type maps, which costs CPU on the reactor.
+- Each new connection pays for SCRAM authentication on the reactor thread. For latency-sensitive starts, warm the pool
+  (`min_connections` and `preconnect`) before the queue fills.
+
+### Lock strategies
+
+`:advisory` and `:hybrid` hold a session-level advisory lock for every in-flight job, so each job holds a database
+connection for its whole run, which defeats the point of fibers. A fiber pool logs a warning at boot under either one:
+
+```
+GoodJob::Scheduler(queues=io max_fibers=500 reactors=1) runs jobs as fibers under the :hybrid lock strategy, whose
+advisory locks hold a database connection for every in-flight job. Consider lock_strategy :skiplocked.
+```
+
+```ruby
+config.good_job.lock_strategy = :skiplocked
+```
+
+## Shutdown and kill
+
+On shutdown a fiber pool stops accepting jobs and sends `Async::Stop` to its running fibers, which lets jobs run their
+`ensure` blocks. It waits up to `shutdown_timeout` for them. Reactors still running after that are killed, and the
+database connections of their fibers are closed, so a killed job's advisory locks are released and its transactions
+roll back. Postgres sees the session end either way.
+
+- GoodJob itself waits `shutdown_timeout` before it kills, so a stuck job can hold up shutdown for about twice
+  `shutdown_timeout`. Size your orchestrator's termination grace period accordingly.
+- After a hard kill under `:skiplocked` or `:hybrid`, the killed jobs come back only after the process has exited and
+  about five minutes have passed. That is GoodJob's behaviour, and it is the same on threads.
+- GoodJob 4.24.1: `GoodJob.restart(timeout: positive)` raises. Call `GoodJob.shutdown` and then `GoodJob.restart`.
+
+## Development reloading
+
+With `config.enable_reloading` on, GoodJob wraps each job in `Rails.application.reloader.wrap`, which would reload
+from inside one fiber while others on its reactor thread are mid-job. Fiber pools take Rails' reload lock per reactor
+instead: a reactor holds it while it has jobs running, and only the reactor reloads.
+
+When code changes, each reactor stops starting jobs, drains the ones in flight, and then the reload runs and the
+reactor resumes on the new code. The drain is bounded by `shutdown_timeout`: jobs still running after it are
+interrupted (as on kill) and retried on the reloaded code. Each drain is instrumented as `reload_drain.good_job`.
+
+- A job that never yields delays noticing the change, because the check stats files and every stat waits behind it.
+- Limitation: child fibers a job spawns do not inherit the flag that marks the reloader as active, so a
+  `reloader.wrap` or an Active Job `execute` inside one can start a reload while other jobs run. Development only.
+
+In production (`enable_reloading` off) the reload lock is never touched.
+
+## Modes
+
+- `:external` (the `good_job` CLI), including pipe-delimited pools, which are flattened as GoodJob flattens them
+  in-process.
+- `:async` and `:async_server`: under Falcon the web server is detected when Rails boots during `config.ru` loading. In
+  any other setup (a different server, a rake task, a console) use `:async_all`.
+- `:inline` runs jobs in the calling process and ignores the suffix.
+
+## Notifications and stats
+
+The "started scheduler" log line and the scheduler's name show the shape:
+
+```
+GoodJob 4.24.1 started scheduler with queues=io max_fibers=500 reactors=5.
+```
+
+`GoodJob::Scheduler#stats` keeps GoodJob's keys, with `max_threads` (and so `active_threads` and `available_threads`)
+counting fibers as `N * M`, so the dashboard and process records keep working. A fiber pool adds `reactors` and
+`fibers_per_reactor`:
+
+```ruby
+GoodJob::Scheduler.instances.map(&:stats)
+# => [{ name: "GoodJob::Scheduler(queues=io max_fibers=500 reactors=5)", queues: "io", max_threads: 500,
+#       active_threads: 12, available_threads: 488, reactors: 5, fibers_per_reactor: 100, ... }]
+```
+
+Instrumented with `ActiveSupport::Notifications`:
+
+| Name                             | Payload                                               | When                                    |
+|----------------------------------|-------------------------------------------------------|-----------------------------------------|
+| `scheduler_create_pool.good_job` | GoodJob's, plus `reactors` and `fibers_per_reactor`   | A fiber pool is created (GoodJob's own) |
+| `reload_drain.good_job`          | `reactor`                                             | A reactor drains for a reload (a block) |
+
+## Limitations
+
+- CPU-bound jobs, and C extensions that block the thread without yielding (`mysql2`, and others), stall the whole
+  reactor, since fibers only switch when a job waits. Keep them on thread queues, or use `NxMf` to contain them.
+- Rails per-request state (such as `ActiveSupport::CurrentAttributes`) is not propagated to the child fibers a job
+  spawns.
+
+## Development
+
+```bash
+$ mise install                # Ruby, plus the PostgreSQL client
+$ docker compose up -d --wait # PostgreSQL (port 5436)
+$ bin/rspec
+$ bin/rubocop
+```
+
+The specs run against a dummy Rails application in `spec/dummy`. The server is selected with `DATABASE_HOST`,
+`DATABASE_PORT`, `DATABASE_USERNAME`, `DATABASE_PASSWORD` and `DATABASE` (and `DATABASE_POOL` for the adapter pool),
+which default to the Docker server above:
+
+```bash
+$ DATABASE_HOST=127.0.0.1 DATABASE_PORT=5436 DATABASE_USERNAME=good_job_async_executor \
+    DATABASE_PASSWORD=good_job_async_executor DATABASE=good_job_async_executor_test bin/rspec
+```
+
+`bin/rspec spec/falcon` runs the gem under a real Falcon server, enqueuing 100 sleeping jobs that run in-process as
+fibers while `/ping` latency stays low.
+
+Run the suite against each GoodJob the gemspec allows with `BUNDLE_GEMFILE`:
+
+```bash
+$ BUNDLE_GEMFILE=gemfiles/good_job_4_23.gemfile bin/rspec
+$ BUNDLE_GEMFILE=gemfiles/good_job_latest.gemfile bin/rspec
+```
+
+The examples for `active_record-async_connection_pool` run when a checkout of it sits beside this one
+(`../active_record-async_connection_pool`), and are skipped otherwise.
+
+## License
+
+The gem is available as open source under the terms of the [MIT License](https://opensource.org/licenses/MIT).
