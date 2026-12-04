@@ -156,9 +156,8 @@ module GoodJob
       def kill
         shutdown
         @reactors.each(&:stop_tasks)
-        return if wait_for_termination(kill_grace)
-
-        @reactors.select(&:alive?).each { |reactor| abandon(reactor) }
+        grace = kill_grace
+        abandon_stuck(grace) unless wait_for_termination(grace)
       end
 
       # The fibers currently running a task, across every reactor.
@@ -199,6 +198,18 @@ module GoodJob
         @reactors = Array.new(shape.reactors) { |index| build_reactor(index) }
         @watch_stop = Concurrent::Event.new
         @watchdog = (Thread.new { watch } if @reload_gate)
+      end
+
+      # Abandons every reactor still running. One reloading goes last, after up to another `grace` for its reload: one
+      # killed mid-reload could leave the app half unloaded, and the reload may be waiting on the others.
+      #
+      #: (Float | Integer) -> void
+      def abandon_stuck(grace)
+        reloading, stuck = @reactors.select(&:alive?).partition(&:reloading?)
+        stuck.each { |reactor| abandon(reactor) }
+        reloading.each do |reactor|
+          abandon(reactor) unless reactor.wait_while_reloading(grace) && reactor.join(ABANDON_GRACE)
+        end
       end
 
       # `kill_timeout`, or `DEFAULT_KILL_GRACE` when it is nil or negative.

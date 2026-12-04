@@ -149,7 +149,9 @@ contract spec.
        fixed 5s (`Executor::DEFAULT_KILL_GRACE`). *(Decided by the user: kill never hangs. This overrides the earlier
        plan that a negative timeout waits forever; GoodJob's default `shutdown_timeout` is -1, and GoodJob calls
        `kill` whenever its caller passes a non-negative timeout, so waiting forever there would hang.)*
-    3. Any reactor thread that still has running fibers is killed with `Thread#kill`.
+    3. Any reactor thread that still has running fibers is killed with `Thread#kill`, one after another. A reactor in
+       the middle of a development reload is never stopped or killed then: it is left until last, given up to another
+       grace to finish the reload (no new reload starts once `kill` began), and killed only if it still has not.
   - **Connections:** `Thread#kill` does run the `ensure` blocks of a killed reactor's fibers, on the dying thread with
     a working scheduler, but out of order and possibly cut short (a yield inside a cancelled fiber's `ensure`
     re-raises the cancel), and they may check out or reconnect a session while unwinding. So `kill` snapshots the

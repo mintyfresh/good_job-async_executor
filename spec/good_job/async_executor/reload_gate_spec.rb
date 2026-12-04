@@ -391,6 +391,39 @@ RSpec.describe GoodJob::AsyncExecutor::ReloadGate do
       ActiveSupport::Notifications.unsubscribe(subscriber)
     end
 
+    # Killing it mid-reload could leave the app half unloaded, so kill waits (up to another kill_timeout) for it.
+    it 'is never stopped or killed by kill while it reloads', :aggregate_failures do
+      reloading = Concurrent::Event.new
+      finish_reload = Concurrent::Event.new
+      reload_ended = Thread::Queue.new
+      allow(described_class).to receive(:reload!) do
+        reloading.set
+        finish_reload.wait(5)
+        reload_ended << :completed
+      rescue Exception => error # rubocop:disable Lint/RescueException
+        reload_ended << error.class
+        raise
+      end
+      log = Thread::Queue.new
+      post_sleeper(log, :first)
+      wait_until { log.size == 1 }
+      pending.make_true
+      executor.post { log << [:second, :started, now] }
+      release.make_true
+      expect(reloading.wait(2)).to be(true)
+
+      killer = Thread.new { executor.kill }
+      spawned << killer
+      sleep 0.4 # past kill_timeout (0.3s)
+      finish_reload.set
+
+      expect(killer.join(2)).to eq(killer)
+      expect(reload_ended.pop(timeout: 1)).to eq(:completed)
+      expect(abandoned).to be_empty
+      expect(executor.wait_for_termination(0)).to be(true)
+      expect(log.size).to eq(2) # the queued task is dropped, as on any kill
+    end
+
     it 'is never handed over for replacement while it reloads', :aggregate_failures do
       reloading = Concurrent::Event.new
       finish_reload = Concurrent::Event.new

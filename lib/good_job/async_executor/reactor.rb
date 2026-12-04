@@ -112,10 +112,12 @@ module GoodJob
       end
 
       # Sends `Async::Stop` to every running task and starts nothing more, dropping queued tasks. A task receives the
-      # stop at its next yield, so one that never yields keeps the reactor alive until `abandon`.
+      # stop at its next yield, so one that never yields keeps the reactor alive until `abandon`. A reload in progress
+      # is never cut short: the stop waits for it, and no reload starts after this.
       #
       #: () -> void
       def stop_tasks
+        @stopping.make_true
         @control << [:stop_tasks]
       end
 
@@ -195,6 +197,8 @@ module GoodJob
         Sync do |root|
           # Signalled whenever a task finishes.
           @finished = Async::Condition.new
+          # Signalled whenever a reload ends.
+          @reload_done = Async::Condition.new
           # Transient, so it never keeps a drained reactor from exiting.
           root.async(transient: true) { control(root) }
 
@@ -243,6 +247,7 @@ module GoodJob
           command, since = @control.pop
           case command
           when :stop_tasks
+            @reload_done.wait while reloading?
             return root.stop
           when :stop_draining_tasks
             @tasks.to_a.each(&:stop) if since == @draining_since.get
@@ -260,8 +265,8 @@ module GoodJob
         started = false
         wait_until { @active.value < @size }
         drain_and_reload if @reload_gate && (@draining_since.get || reload_pending?)
-        # A reactor being replaced leaves the task to its successor.
-        return if @handing_over.true?
+        # A reactor being replaced leaves the task to its successor; one being stopped drops it.
+        return if leaving?
 
         take_reload_share
         begin

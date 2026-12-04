@@ -52,6 +52,22 @@ module GoodJob
           true
         end
 
+        # Whether the reactor is reloading right now.
+        #
+        #: () -> bool
+        def reloading?
+          @replacement_lock.synchronize { @reloading }
+        end
+
+        # Waits, for at most `timeout` seconds, while the reactor reloads. True once it is not reloading.
+        #
+        #: (Float | Integer) -> bool
+        def wait_while_reloading(timeout) # rubocop:disable Naming/PredicateMethod
+          deadline = monotonic_now + timeout
+          sleep 0.01 while reloading? && monotonic_now < deadline
+          !reloading?
+        end
+
       private
 
         #: () -> void
@@ -62,6 +78,8 @@ module GoodJob
           # Held briefly to decide, atomically, between reloading and being handed over to a replacement.
           @replacement_lock = Thread::Mutex.new
           @reloading = false
+          # Set by `stop_tasks`: no reload starts after it.
+          @stopping = Concurrent::AtomicBoolean.new
         end
 
         # Starts nothing until every running task has finished (their `ensure` gives the reload lock back on the last
@@ -79,18 +97,33 @@ module GoodJob
               report(error)
             end
             wait_until { @active.value.zero? }
-            next unless @replacement_lock.synchronize { @reloading = !@handing_over.true? }
-
-            begin
-              gate.reload!
-            rescue StandardError => error
-              report(error)
-            ensure
-              @replacement_lock.synchronize { @reloading = false }
-            end
+            reload_unless_leaving(gate)
           end
         ensure
           @draining_since.set(nil)
+        end
+
+        # Reloads, unless the reactor is being handed over or stopped (decided atomically with them).
+        #
+        #: (untyped) -> void
+        def reload_unless_leaving(gate)
+          return unless @replacement_lock.synchronize { @reloading = !leaving? }
+
+          begin
+            gate.reload!
+          rescue StandardError => error
+            report(error)
+          ensure
+            @replacement_lock.synchronize { @reloading = false }
+            @reload_done.signal
+          end
+        end
+
+        # Whether the reactor is being handed over to a replacement or stopped for kill, so starts nothing more.
+        #
+        #: () -> bool
+        def leaving?
+          @handing_over.true? || @stopping.true?
         end
 
         # The gate's check for a pending reload. One that fails (eg. a file deleted while Rails' watcher scans) is
