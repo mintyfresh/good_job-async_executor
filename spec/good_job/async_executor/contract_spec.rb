@@ -42,7 +42,8 @@ RSpec.describe 'The executor contract with GoodJob::Scheduler' do
 
     after :each do
       scheduler.shutdown(timeout: 5)
-      GoodJob::Scheduler.prune(scheduler)
+      # Unregisters it; `prune` takes candidates only since GoodJob 4.24.
+      GoodJob::Scheduler.instances.delete(scheduler)
     end
 
     it 'counts fibers as threads and adds the shape to its stats' do
@@ -65,7 +66,8 @@ RSpec.describe 'The executor contract with GoodJob::Scheduler' do
 
     after :each do
       scheduler.shutdown(timeout: 5)
-      GoodJob::Scheduler.prune(scheduler)
+      # Unregisters it; `prune` takes candidates only since GoodJob 4.24.
+      GoodJob::Scheduler.instances.delete(scheduler)
     end
 
     it 'keeps GoodJob thread pool, name and stats' do

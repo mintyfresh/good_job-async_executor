@@ -16,6 +16,11 @@
 #
 # See https://rubydoc.info/gems/rspec-core/RSpec/Core/Configuration
 RSpec.configure do |config|
+  # The Falcon specs boot a server and run for several seconds, so they run only on their own:
+  # `bin/rspec spec/falcon`.
+  falcon_dir = File.expand_path('falcon', __dir__)
+  config.filter_run_excluding :falcon unless config.files_to_run.all? { |file| file.start_with?(falcon_dir) }
+
   # rspec-expectations config goes here. You can use an alternate
   # assertion/expectation library such as wrong or the stdlib/minitest
   # assertions if you prefer.

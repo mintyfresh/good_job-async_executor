@@ -1,0 +1,6 @@
+# frozen_string_literal: true
+
+# The suite against GoodJob 4.23.x: BUNDLE_GEMFILE=gemfiles/good_job_4_23.gemfile bin/rspec
+eval_gemfile '../Gemfile'
+
+gem 'good_job', '~> 4.23.0'

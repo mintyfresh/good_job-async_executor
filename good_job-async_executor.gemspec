@@ -25,5 +25,6 @@ Gem::Specification.new do |spec|
 
   spec.add_dependency 'activesupport', '>= 8.1'
   spec.add_dependency 'async', '>= 2'
-  spec.add_dependency 'good_job', '>= 4.20', '< 5'
+  # 4.23 added the instance registry (`register_instance`) that the fiber scheduler's `create_executor` calls.
+  spec.add_dependency 'good_job', '>= 4.23', '< 5'
 end

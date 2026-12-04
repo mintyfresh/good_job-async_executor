@@ -78,3 +78,115 @@ jobs:
           DATABASE_USERNAME: good_job_async_executor
           DATABASE_PASSWORD: good_job_async_executor
           DATABASE: good_job_async_executor_test
+
+  good_job:
+    name: GoodJob (${{ matrix.gemfile }})
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: good_job_async_executor
+          POSTGRES_PASSWORD: good_job_async_executor
+          POSTGRES_DB: good_job_async_executor_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    # Every GoodJob minor the gemspec allows, since the gem leans on GoodJob internals (see the contract spec).
+    strategy:
+      fail-fast: false
+      matrix:
+        gemfile:
+          - good_job_4_23
+          - good_job_latest
+
+    env:
+      BUNDLE_GEMFILE: ${{ github.workspace }}/gemfiles/${{ matrix.gemfile }}.gemfile
+      RAILS_ENV: test
+      DATABASE_HOST: 127.0.0.1
+      DATABASE_PORT: 5432
+      DATABASE_USERNAME: good_job_async_executor
+      DATABASE_PASSWORD: good_job_async_executor
+      DATABASE: good_job_async_executor_test
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Set up Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '4.0.10'
+          bundler-cache: true
+      - name: Raise Postgres max_connections
+        run: |
+          docker exec ${{ job.services.postgres.id }} \
+            psql -U good_job_async_executor -d good_job_async_executor_test -c 'ALTER SYSTEM SET max_connections = 400'
+          docker restart ${{ job.services.postgres.id }}
+          for attempt in $(seq 30); do
+            docker exec ${{ job.services.postgres.id }} pg_isready -U good_job_async_executor && break
+            sleep 1
+          done
+      - name: RSpec
+        run: bin/rspec
+
+  falcon:
+    name: Falcon
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: good_job_async_executor
+          POSTGRES_PASSWORD: good_job_async_executor
+          POSTGRES_DB: good_job_async_executor_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      RAILS_ENV: test
+      DATABASE_HOST: 127.0.0.1
+      DATABASE_PORT: 5432
+      DATABASE_USERNAME: good_job_async_executor
+      DATABASE_PASSWORD: good_job_async_executor
+      DATABASE: good_job_async_executor_test
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Set up Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '4.0.10'
+          bundler-cache: true
+      # The app's 100 job fibers each hold a session while they run.
+      - name: Raise Postgres max_connections
+        run: |
+          docker exec ${{ job.services.postgres.id }} \
+            psql -U good_job_async_executor -d good_job_async_executor_test -c 'ALTER SYSTEM SET max_connections = 400'
+          docker restart ${{ job.services.postgres.id }}
+          for attempt in $(seq 30); do
+            docker exec ${{ job.services.postgres.id }} pg_isready -U good_job_async_executor && break
+            sleep 1
+          done
+      # The Falcon app shares the dummy app's database, which the main suite would otherwise set up.
+      - name: Load schema
+        run: spec/dummy/bin/rails db:schema:load
+      - name: Falcon specs
+        run: bin/rspec spec/falcon
+      - name: Falcon server log
+        if: failure()
+        run: tail -n 200 tmp/falcon_server.log

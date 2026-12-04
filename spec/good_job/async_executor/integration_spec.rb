@@ -67,7 +67,8 @@ RSpec.describe 'GoodJob with fiber queue groups' do
 
     after :each do
       built.each { |scheduler| scheduler.shutdown(timeout: 5) }
-      GoodJob::Scheduler.prune(*built)
+      # Unregisters them; `prune` takes candidates only since GoodJob 4.24.
+      GoodJob::Scheduler.instances.delete_if { |scheduler| built.include?(scheduler) }
     end
 
     def build_scheduler(queue_name)

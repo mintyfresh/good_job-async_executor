@@ -9,7 +9,8 @@ require 'tmpdir'
 # output as `JOB_LOG` lines, since the spec cannot read the subprocess's memory.
 class GoodJobCli
   DUMMY_ROOT = File.expand_path('../dummy', __dir__)
-  GEMFILE = File.expand_path('../../Gemfile', __dir__)
+  # The spec's own Gemfile, so a gemfiles/ run starts the CLI on that GoodJob version.
+  GEMFILE = File.expand_path(ENV.fetch('BUNDLE_GEMFILE', File.expand_path('../../Gemfile', __dir__)))
   JOB_LOG_LINE = /^JOB_LOG (?<kind>\S+) pid=(?<pid>\d+) thread=(?<thread>.*)$/
 
   # Starts `good_job start` with `args`, runs the block with it, and stops it however the block ends.

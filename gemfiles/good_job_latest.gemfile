@@ -1,0 +1,6 @@
+# frozen_string_literal: true
+
+# The suite against the newest GoodJob the gemspec allows: BUNDLE_GEMFILE=gemfiles/good_job_latest.gemfile bin/rspec
+eval_gemfile '../Gemfile'
+
+gem 'good_job', '< 5'
