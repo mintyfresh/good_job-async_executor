@@ -178,6 +178,19 @@ RSpec.describe 'GoodJob with fiber queue groups' do
       ActiveSupport::IsolatedExecutionState.isolation_level = :fiber
     end
 
+    it 'refuses an invalid GOOD_JOB_ASYNC_EXECUTOR_HARD_STOP_TIMEOUT when a fiber pool is built' do
+      variable = GoodJob::AsyncExecutor::HARD_STOP_TIMEOUT_VARIABLE
+      saved = ENV.fetch(variable, nil)
+      ENV[variable] = 'soon'
+      ActiveRecord::Base.connection_handler.clear_active_connections!
+      configuration = good_job_configuration(queues: 'io:5f')
+
+      expect { GoodJob::MultiScheduler.from_configuration(configuration, capsule: GoodJob::Capsule.new(configuration:)) }
+        .to raise_error(ArgumentError, /#{variable}.*"soon"/)
+    ensure
+      saved.nil? ? ENV.delete(variable) : ENV.store(variable, saved)
+    end
+
     it 'does not check isolation for thread segments' do
       ActiveRecord::Base.connection_handler.clear_active_connections!
       ActiveSupport::IsolatedExecutionState.isolation_level = :thread

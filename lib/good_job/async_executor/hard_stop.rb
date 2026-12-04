@@ -37,6 +37,14 @@ module GoodJob
         @hard_stop_timeout = seconds
       end
 
+      # Raises ArgumentError naming the environment variable when it holds an invalid value, so a bad value fails when a
+      # fiber pool is built rather than at the first kill. A blank or unset variable is fine.
+      #
+      #: () -> void
+      def validate_hard_stop_timeout_variable!
+        hard_stop_timeout_from_environment
+      end
+
     private
 
       #: () -> Float?

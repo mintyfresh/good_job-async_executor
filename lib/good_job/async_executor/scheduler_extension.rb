@@ -75,10 +75,12 @@ module GoodJob
       end
 
       # Kill and drain graces follow the capsule's own `shutdown_timeout` (and `AsyncExecutor.hard_stop_timeout`). A
-      # reactor killed and replaced for a reload has its jobs' claims released (see `ClaimRelease`).
+      # reactor killed and replaced for a reload has its jobs' claims released (see `ClaimRelease`). An invalid
+      # `GOOD_JOB_ASYNC_EXECUTOR_HARD_STOP_TIMEOUT` raises ArgumentError here, not at the first kill.
       #
       #: (QueueShape) -> Executor
       def build_fiber_executor(shape)
+        AsyncExecutor.validate_hard_stop_timeout_variable!
         Executor.new(shape:, name: @name,
                      shutdown_timeout: -> { capsule_configuration.shutdown_timeout },
                      on_abandon: ConnectionCleanup.method(:release),
