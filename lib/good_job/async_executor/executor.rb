@@ -47,22 +47,27 @@ module GoodJob
       # `reload_gate` (`ReloadGate`, in development) makes reactors hold the reload lock and drain for reloads. A drain
       # that outlasts `kill_timeout` stops its tasks as `kill` does: `Async::Stop` once `kill_timeout` has passed, then,
       # if a task still has not stopped after `kill_timeout` more, the reactor is killed, its fibers go to `on_abandon`,
-      # and a fresh reactor takes its place and its queued tasks.
+      # and a fresh reactor takes its place and its queued tasks. `on_replace` receives the fibers of a reactor about to
+      # be replaced, before it is killed, and returns a callable run once it has been abandoned (eg. to release what
+      # its jobs claimed, read while they still run).
       #
       # @rbs shape: QueueShape
       # @rbs name: String
       # @rbs on_error: (^(Exception) -> void)?
       # @rbs kill_timeout: ^() -> (Float | Integer)?
       # @rbs on_abandon: ^(Array[Fiber]) -> void
+      # @rbs on_replace: ^(Array[Fiber]) -> (^() -> void)?
       # @rbs reload_gate: untyped
       # @rbs return: void
-      def initialize(shape:, name:, on_error: nil, kill_timeout: -> {}, on_abandon: -> (_fibers) {}, reload_gate: nil) # rubocop:disable Metrics/ParameterLists
+      def initialize(shape:, name:, on_error: nil, kill_timeout: -> {}, # rubocop:disable Metrics/ParameterLists
+                     on_abandon: -> (_fibers) {}, on_replace: -> (_fibers) {}, reload_gate: nil)
         raise ArgumentError, "#{self.class} needs a fiber queue shape" unless shape.fibers?
 
         @shape = shape
         @name = name
         @kill_timeout = kill_timeout
         @on_abandon = on_abandon
+        @on_replace = on_replace
         @mutex = Thread::Mutex.new
         @shutting_down = false
         @on_error = on_error || -> (error) { report_error(error) }
@@ -276,7 +281,9 @@ module GoodJob
       def replace(reactor, index, since)
         return unless reactor.hand_over_if_stuck!(since)
 
+        after_abandon = report_errors { @on_replace.call(reactor.running_fibers) }
         abandon(reactor)
+        report_errors { after_abandon&.call }
         @mutex.synchronize do
           next unless @reactors[index].equal?(reactor)
 
@@ -297,6 +304,16 @@ module GoodJob
         reactor.abandon(ABANDON_GRACE) { |fibers| @on_abandon.call(fibers) }
       rescue StandardError => error
         @on_error.call(error)
+      end
+
+      # Runs the block, reporting (and returning nil for) a StandardError it raises.
+      #
+      #: [T] () { () -> T } -> T?
+      def report_errors
+        yield
+      rescue StandardError => error
+        @on_error.call(error)
+        nil
       end
 
       # Reports an error that escaped a task the way GoodJob reports thread errors.

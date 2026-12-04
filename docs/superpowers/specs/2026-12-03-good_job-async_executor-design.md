@@ -194,7 +194,12 @@ Only active when `config.enable_reloading` is on. In production the reload lock 
 4. **Drain timeout.** If in-flight jobs haven't finished the kill grace (the capsule's `shutdown_timeout`, or 5s
    when it is negative or nil) of the drain starting, the reactor stops them as `kill` does (`Async::Stop`, then the escalation above, including closing their
    connections), so a job stuck in an infinite loop can't block reloading forever. The interrupted jobs are retried
-   after the reload, on the new code.
+   after the reload, on the new code. Under `:skiplocked` and `:hybrid`, a killed job keeps its row claim
+   (`locked_by_id`): GoodJob releases it in an `ensure`, and a yield in a killed fiber's `ensure` re-raises the kill.
+   So before a reactor is killed for replacement, the claims of the jobs its fibers run are read from their execution
+   state (`GoodJob::CurrentThread.job`), and once it is dead they are released with GoodJob's own release (matching
+   the original claim, so a newer one is untouched), on a thread of its own inside Rails' executor. On shutdown the
+   claims are left, as on threads, for another process's cleanup once this one exits.
 
 Limitation: child fibers a job spawns do not inherit the flag that marks the reloader as active for the job's fiber, so
 a `reloader.wrap` or an Active Job `execute` inside one can reopen the race (a reload from a fiber while other jobs on

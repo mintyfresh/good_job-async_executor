@@ -297,6 +297,33 @@ RSpec.describe GoodJob::AsyncExecutor::ReloadGate do
       end
     end
 
+    context 'when an in-flight task never yields, with an on_replace hook' do
+      subject(:executor) do
+        GoodJob::AsyncExecutor::Executor.new(
+          shape:, name: 'gate-pool', reload_gate:, kill_timeout: -> { kill_timeout },
+          on_abandon: -> (fibers) { abandoned << fibers },
+          on_replace: lambda { |fibers|
+            seen << [:replace, fibers, reactor_thread&.alive?]
+            -> { seen << [:after_abandon, abandoned.size] }
+          }
+        )
+      end
+
+      let(:shape_string) { '1x2f' }
+      let(:seen) { Thread::Queue.new }
+
+      it 'hands it the running fibers before the kill, and runs what it returns once they are abandoned',
+         :aggregate_failures do
+        spinner = post_spinner
+        pending.make_true
+        executor.post { nil }
+
+        wait_until(timeout: 3) { seen.size == 2 }
+        expect(seen.pop).to eq([:replace, [spinner], true])
+        expect(seen.pop).to eq([:after_abandon, 1])
+      end
+    end
+
     context 'when an in-flight task never yields and kill_timeout is negative' do
       let(:shape_string) { '1x2f' }
       let(:kill_timeout) { -1 }

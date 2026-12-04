@@ -163,7 +163,9 @@ When code changes, each reactor stops starting jobs, drains the ones in flight, 
 reactor resumes on the new code. The drain is bounded by the kill grace (`shutdown_timeout`, or 5 seconds when it is
 negative): after that long, jobs still running get `Async::Stop`, and after another grace the reactor is replaced (as
 on kill).
-Interrupted jobs are retried on the reloaded code. Each drain is instrumented as `reload_drain.good_job`.
+Interrupted jobs are retried on the reloaded code: under `:skiplocked` and `:hybrid` a replaced reactor's jobs keep
+their row claim (GoodJob releases it in an `ensure` that a killed fiber cannot finish), so the pool releases those
+claims itself, with GoodJob's own release, once the reactor is gone. Each drain is instrumented as `reload_drain.good_job`.
 
 - A job that never yields delays noticing the change: the reload check stats each watched file, and each stat waits
   for Ruby's lock behind the job holding the thread.

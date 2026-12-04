@@ -1,6 +1,7 @@
 # typed: true
 # frozen_string_literal: true
 
+require 'good_job/async_executor/claim_release'
 require 'good_job/async_executor/connection_cleanup'
 require 'good_job/async_executor/errors'
 require 'good_job/async_executor/executor'
@@ -69,11 +70,20 @@ module GoodJob
                     fibers_per_reactor: shape.fibers_per_reactor, }
         instrument('scheduler_create_pool', payload) do
           @timer_set = GoodJob::Scheduler::TimerSet.new
-          @executor = Executor.new(shape:, name: @name,
-                                   kill_timeout: -> { capsule_configuration.shutdown_timeout },
-                                   on_abandon: ConnectionCleanup.method(:release),
-                                   reload_gate: (ReloadGate if ReloadGate.enabled?))
+          @executor = build_fiber_executor(shape)
         end
+      end
+
+      # The kill grace is the capsule's own `shutdown_timeout`. A reactor killed and replaced for a reload has its
+      # jobs' claims released (see `ClaimRelease`).
+      #
+      #: (QueueShape) -> Executor
+      def build_fiber_executor(shape)
+        Executor.new(shape:, name: @name,
+                     kill_timeout: -> { capsule_configuration.shutdown_timeout },
+                     on_abandon: ConnectionCleanup.method(:release),
+                     on_replace: -> (fibers) { ClaimRelease.prepare(fibers, scheduler: self) },
+                     reload_gate: (ReloadGate if ReloadGate.enabled?))
       end
 
       # GoodJob's `create_task` (unchanged since 4.20), with `Rails.application.executor.wrap` in place of

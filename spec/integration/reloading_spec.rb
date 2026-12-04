@@ -213,13 +213,17 @@ if ENV[RELOADABLE_DIR_VARIABLE]
     # A job that yields is stopped once the drain has taken shutdown_timeout. One that never yields is stopped only by
     # killing its reactor, after shutdown_timeout more, and its spinning also delays noticing the change: the check
     # scans the app's files, and each step waits for the spinning thread to give up Ruby's lock (2-4s here in all).
+    #
+    # Under :skiplocked a job holds its row claim (locked_by_id) rather than an advisory lock, and the killed fiber's
+    # own release of it is cut short, so the executor releases it once the reactor is gone.
     [
-      [:spin, 'a job stuck in a loop that yields', 'stops it', 0.5 + 1],
-      [:spin_hard, 'a job stuck in a loop that never yields', 'replaces its reactor', (2 * 0.5) + 5],
-    ].each do |mode, description, outcome, bound|
-      it "#{outcome} once the drain outlasts shutdown_timeout, for #{description}, then retries it on the new code",
-         :aggregate_failures do
-        start_capsule(queues: 'io:10f', shutdown_timeout: 0.5)
+      [:spin, 'a job stuck in a loop that yields', 'stops it', 0.5 + 1, :advisory],
+      [:spin_hard, 'a job stuck in a loop that never yields', 'replaces its reactor', (2 * 0.5) + 5, :advisory],
+      [:spin_hard, 'a job stuck in a loop that never yields', 'replaces its reactor', (2 * 0.5) + 5, :skiplocked],
+    ].each do |mode, description, outcome, bound, lock_strategy|
+      it "#{outcome} once the drain outlasts shutdown_timeout, for #{description} under #{lock_strategy.inspect}, " \
+         'then retries it on the new code', :aggregate_failures do
+        start_capsule(queues: 'io:10f', shutdown_timeout: 0.5, lock_strategy:)
         stuck = probe(mode).tap { |job| enqueue_all([job]) }
         wait_until { JobLog.of(:probe_started).any? }
         reactor = Thread.list.find { |thread| thread.alive? && thread.name&.include?('-reactor-0') }
