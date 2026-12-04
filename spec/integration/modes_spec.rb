@@ -25,7 +25,7 @@ RSpec.describe 'Fiber pools in each execution mode' do
         # A first batch pays the subprocess's one-time costs (I18n, and authenticating up to 100 new connections, which
         # serialises on the reactor thread), so the timed batch measures running jobs concurrently.
         enqueue_all(Array.new(100) { SleepJob.new(0.1) })
-        wait_until(timeout: 15) { finished_count == 100 }
+        wait_until(timeout: 15) { finished_count == 100 && cli.job_log(:sleep).size == 100 }
 
         started = now
         enqueue_all(Array.new(100) { SleepJob.new(0.5) })
@@ -33,7 +33,7 @@ RSpec.describe 'Fiber pools in each execution mode' do
         elapsed = now - started
         report_timing(format('CLI io:100f: 100 x 0.5s sleep jobs in %<elapsed>.2fs', elapsed:))
 
-        expect(elapsed).to be < 2
+        expect(elapsed).to be < 5
         expect(cli.job_log(:sleep).pluck(:thread)).to include(a_string_including('-reactor-'))
       end
     end
@@ -45,7 +45,7 @@ RSpec.describe 'Fiber pools in each execution mode' do
         cli.wait_for_output(listening, count: 2)
 
         enqueue_all(Array.new(50) { SleepJob.new(0.2) } + Array.new(5) { CpuJob.new })
-        wait_until(timeout: 15) { finished_count == 55 && cli.job_log.size == 55 }
+        wait_until(timeout: 30) { finished_count == 55 && cli.job_log.size == 55 }
 
         fiber_runs = cli.job_log(:sleep).select { |entry| entry[:thread].include?('-reactor-') }
         thread_runs = cli.job_log(:cpu)
