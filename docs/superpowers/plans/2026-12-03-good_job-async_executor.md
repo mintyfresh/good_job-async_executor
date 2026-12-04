@@ -335,7 +335,7 @@ good_job), PostgreSQL 18, RSpec, RuboCop, Tapioca inline RBS, falcon (test), act
 - [ ] **Step 1: Write failing specs.**
   - GoodJob reports in-webserver under Falcon (`GoodJob.configuration.in_webserver?` from `/_stats`).
   - 100 enqueued sleep jobs run in-process as fibers and finish in under 2s, while `/ping` p95 stays under 100ms.
-- [ ] **Step 2: Run** the contract and integration specs under every gemfile. If 4.20 fails the contract, raise the
+- [ ] **Step 2: Run** the contract and integration specs under every gemfile. If 4.23 fails the contract, raise the
   floor in the gemspec and README to the oldest passing minor, and note it.
 - [ ] **Step 3: Commit** `git commit -m "Add Falcon and GoodJob version matrix"`
 

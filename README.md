@@ -63,8 +63,9 @@ $ GOOD_JOB_QUEUES='default:5;io:500f' bundle exec good_job start
 $ bundle exec good_job start --queues='io:5x100f'
 ```
 
-A count without a suffix is a thread count. An invalid count (`0f`, `0x10f`, `5x0f`, `f`, `io:abc`) raises `ArgumentError` at boot. That includes thread-only apps:
-stock GoodJob silently read counts such as `io:abc` or `io:5.5` with `to_i`, and this gem raises instead.
+A count without a suffix is a thread count. An invalid count (`0f`, `0x10f`, `5x0f`, `f`, `io:abc`) raises
+`ArgumentError` at boot. That includes thread-only apps: stock GoodJob silently read counts such as `io:abc` or
+`io:5.5` with `to_i`, and this gem raises instead.
 
 A fiber suffix is only accepted in the queue string. `GOOD_JOB_THREADS`, `GOOD_JOB_MAX_THREADS`, `--threads`,
 `--max-threads` and `config.good_job.max_threads` raise `ArgumentError` when given one (`100f`, `5x100f`, in either
@@ -94,8 +95,9 @@ own warning about the pool being smaller than its thread count counts fibers as 
 
 ### With active_record-async_connection_pool
 
-The better fit is [active_record-async_connection_pool](https://github.com/mintyfresh/active_record-async_connection_pool),
-which lets fibers share a small pool of physical connections. Enable `raw_pool` for the database:
+The better fit is
+[active_record-async_connection_pool](https://github.com/mintyfresh/active_record-async_connection_pool), which lets
+fibers share a small pool of physical connections. Enable `raw_pool` for the database:
 
 ```yaml
 # config/database.yml
@@ -133,10 +135,10 @@ config.good_job.lock_strategy = :skiplocked
 
 ## Shutdown and kill
 
-On shutdown a fiber pool stops accepting jobs and sends `Async::Stop` to its running fibers, which lets jobs run their
-`ensure` blocks. It waits up to `shutdown_timeout` for them. Reactors still running after that are killed, and the
-database connections of their fibers are closed, so a killed job's advisory locks are released and its transactions
-roll back. Postgres sees the session end either way.
+On shutdown a fiber pool stops accepting jobs and lets running ones finish. If GoodJob's `shutdown_timeout` expires, it
+sends `Async::Stop` (so jobs run their `ensure` blocks) and waits up to `shutdown_timeout` more. Reactors still running
+after that are killed, and the database connections of their fibers are closed, so a killed job's advisory locks are
+released and its transactions roll back. Postgres sees the session end either way.
 
 - GoodJob itself waits `shutdown_timeout` before it kills, so a stuck job can hold up shutdown for about twice
   `shutdown_timeout`. Size your orchestrator's termination grace period accordingly.
@@ -151,10 +153,12 @@ from inside one fiber while others on its reactor thread are mid-job. Fiber pool
 instead: a reactor holds it while it has jobs running, and only the reactor reloads.
 
 When code changes, each reactor stops starting jobs, drains the ones in flight, and then the reload runs and the
-reactor resumes on the new code. The drain is bounded by `shutdown_timeout`: jobs still running after it are
-interrupted (as on kill) and retried on the reloaded code. Each drain is instrumented as `reload_drain.good_job`.
+reactor resumes on the new code. The drain is bounded by `shutdown_timeout`: after that long, jobs
+still running get `Async::Stop`, and after another `shutdown_timeout` the reactor is replaced (as on kill).
+Interrupted jobs are retried on the reloaded code. Each drain is instrumented as `reload_drain.good_job`.
 
-- A job that never yields delays noticing the change, because the check stats files and every stat waits behind it.
+- A job that never yields delays noticing the change: the reload check stats each watched file, and each stat waits
+  for Ruby's lock behind the job holding the thread.
 - Limitation: child fibers a job spawns do not inherit the flag that marks the reloader as active, so a
   `reloader.wrap` or an Active Job `execute` inside one can start a reload while other jobs run. Development only.
 
@@ -188,10 +192,10 @@ GoodJob::Scheduler.instances.map(&:stats)
 
 Instrumented with `ActiveSupport::Notifications`:
 
-| Name                             | Payload                                               | When                                    |
-|----------------------------------|-------------------------------------------------------|-----------------------------------------|
-| `scheduler_create_pool.good_job` | GoodJob's, plus `reactors` and `fibers_per_reactor`   | A fiber pool is created (GoodJob's own) |
-| `reload_drain.good_job`          | `reactor`                                             | A reactor drains for a reload (a block) |
+| Name                             | Payload                                          | When                         |
+|----------------------------------|--------------------------------------------------|------------------------------|
+| `scheduler_create_pool.good_job` | GoodJob's, plus `reactors`, `fibers_per_reactor` | A fiber pool is created      |
+| `reload_drain.good_job`          | `reactor`                                        | A reactor drains (a block)   |
 
 ## Limitations
 
