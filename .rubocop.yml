@@ -120,6 +120,7 @@ RSpec/ExampleLength:
     - "spec/good_job/async_executor/executor_spec.rb"
     - "spec/good_job/async_executor/executor_shutdown_spec.rb"
     - "spec/good_job/async_executor/reactor_spec.rb"
+    - "spec/good_job/async_executor/reload_gate_spec.rb"
     - "spec/good_job/async_executor/connection_cleanup_spec.rb"
     - "spec/good_job/async_executor/integration_spec.rb"
     - "spec/integration/*_spec.rb"

@@ -16,3 +16,8 @@ development:
 test:
   <<: *default
   database: <%= ENV.fetch('DATABASE', 'good_job_async_executor_test') %>
+
+# spec/integration/reloading_spec.rb runs a process of its own in this environment, against the test database.
+reloading:
+  <<: *default
+  database: <%= ENV.fetch('DATABASE', 'good_job_async_executor_test') %>

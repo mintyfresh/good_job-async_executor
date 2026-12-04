@@ -5,6 +5,7 @@ require 'good_job/async_executor/connection_cleanup'
 require 'good_job/async_executor/errors'
 require 'good_job/async_executor/executor'
 require 'good_job/async_executor/multi_scheduler_extension'
+require 'good_job/async_executor/reload_gate'
 
 module GoodJob
   module AsyncExecutor
@@ -12,9 +13,8 @@ module GoodJob
     # instead of GoodJob's thread pool; everything else about it (polling, caching, task blocks, shutdown) is GoodJob's.
     # Without a fiber shape, nothing changes.
     #
-    # Seam: GoodJob's `create_task` block (unchanged here) wraps each job in `Rails.application.reloader.wrap`. A later
-    # change makes fiber schedulers (`fiber_pool?`) use `Rails.application.executor.wrap` instead while reloading is
-    # enabled, with the reactor holding the reload lock; it belongs in a `create_task` override here.
+    # While code reloading is enabled, a fiber scheduler's jobs run inside `Rails.application.executor.wrap` rather
+    # than GoodJob's `reloader.wrap`, and each reactor holds the reload lock for them (see `ReloadGate`).
     module SchedulerExtension
       LOCK_STRATEGIES_HOLDING_SESSIONS = %i[advisory hybrid].freeze
 
@@ -71,8 +71,34 @@ module GoodJob
           @timer_set = GoodJob::Scheduler::TimerSet.new
           @executor = Executor.new(shape:, name: @name,
                                    kill_timeout: -> { GoodJob.configuration.shutdown_timeout },
-                                   on_abandon: ConnectionCleanup.method(:release))
+                                   on_abandon: ConnectionCleanup.method(:release),
+                                   reload_gate: (ReloadGate if ReloadGate.enabled?))
         end
+      end
+
+      # GoodJob's `create_task` (unchanged since 4.20), with `Rails.application.executor.wrap` in place of
+      # `reloader.wrap` for a fiber shape while reloading is enabled. `reloader.wrap` would reload from inside one job's
+      # fiber, while other jobs on the same reactor thread are mid-perform, since the reload lock counts that thread as
+      # one holder; the reactor reloads between jobs instead.
+      #
+      #: (?untyped, ?fanout: bool?) -> void
+      def create_task(delay = 0, fanout: false)
+        return super unless fiber_pool? && ReloadGate.enabled?
+
+        future = Concurrent::ScheduledTask.new(delay, args: [self, performer], executor:,
+                                                      timer_set:) do |thr_scheduler, thr_performer|
+          Thread.current.name = Thread.current.name.sub('-worker-', '-thread-') if Thread.current.name
+          GoodJob::SafeState[:good_job_scheduler] = thr_scheduler
+          Thread.current.priority = -3 if thr_scheduler.lower_thread_priority
+
+          ReloadGate.wrap do
+            thr_performer.next do |found|
+              thr_scheduler.create_thread({ fanout: }) if found && fanout
+            end
+          end
+        end
+        future.add_observer(self, :task_observer)
+        future.execute
       end
 
       # Every job keeps its state (`GoodJob::CurrentThread`, ActiveRecord leases, `Current` attributes) in Rails'

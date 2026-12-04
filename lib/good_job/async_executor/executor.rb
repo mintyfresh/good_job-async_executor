@@ -20,6 +20,13 @@ module GoodJob
       # anyway.
       ABANDON_GRACE = 0.5
 
+      # How often, with a reload gate, the executor checks on reactors draining for a reload.
+      WATCH_INTERVAL = 0.1
+
+      # How often, at most, the executor itself asks whether a reload is pending for a busy reactor with tasks waiting.
+      # Without an evented file watcher each check scans the app's files, and reactors already check before each task.
+      PENDING_CHECK_INTERVAL = 0.5
+
       #: QueueShape
       attr_reader :shape
 
@@ -33,13 +40,19 @@ module GoodJob
       # killed; nil or negative waits forever. `on_abandon` receives the fibers still running on each reactor about to
       # be killed, so whatever they hold can be released.
       #
+      # `reload_gate` (`ReloadGate`, in development) makes reactors hold the reload lock and drain for reloads. A drain
+      # that outlasts `kill_timeout` stops its tasks as `kill` does: `Async::Stop` once `kill_timeout` has passed, then,
+      # if a task still has not stopped after `kill_timeout` more, the reactor is killed, its fibers go to `on_abandon`,
+      # and a fresh reactor takes its place and its queued tasks.
+      #
       # @rbs shape: QueueShape
       # @rbs name: String
       # @rbs on_error: (^(Exception) -> void)?
       # @rbs kill_timeout: ^() -> (Float | Integer)?
       # @rbs on_abandon: ^(Array[Fiber]) -> void
+      # @rbs reload_gate: untyped
       # @rbs return: void
-      def initialize(shape:, name:, on_error: nil, kill_timeout: -> {}, on_abandon: -> (_fibers) {})
+      def initialize(shape:, name:, on_error: nil, kill_timeout: -> {}, on_abandon: -> (_fibers) {}, reload_gate: nil) # rubocop:disable Metrics/ParameterLists
         raise ArgumentError, "#{self.class} needs a fiber queue shape" unless shape.fibers?
 
         @shape = shape
@@ -49,9 +62,10 @@ module GoodJob
         @mutex = Thread::Mutex.new
         @shutting_down = false
         @on_error = on_error || -> (error) { report_error(error) }
-        @reactors = Array.new(shape.reactors) do |index|
-          Reactor.new(name: "#{name}-reactor-#{index}", size: shape.fibers_per_reactor, on_error: @on_error)
-        end
+        @reload_gate = reload_gate
+        @reactors = Array.new(shape.reactors) { |index| build_reactor(index) }
+        @watch_stop = Concurrent::Event.new
+        @watchdog = (Thread.new { watch } if reload_gate)
       end
 
       # Queues the task on the live reactor with the most free slots. Never blocks, so tasks may post from their own
@@ -117,6 +131,7 @@ module GoodJob
 
           @shutting_down = true
           @reactors.each(&:stop)
+          @watch_stop.set
         end
       end
 
@@ -151,10 +166,10 @@ module GoodJob
       def wait_for_termination(timeout = nil)
         deadline = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC) + timeout if timeout
 
+        remaining = -> { deadline && [deadline - ::Process.clock_gettime(::Process::CLOCK_MONOTONIC), 0].max }
         @reactors.all? do |reactor|
-          remaining = deadline && [deadline - ::Process.clock_gettime(::Process::CLOCK_MONOTONIC), 0].max
-          reactor.join(remaining)
-        end
+          reactor.join(remaining.call)
+        end && (@watchdog.nil? || !@watchdog.join(remaining.call).nil?)
       end
 
       # Fiber-specific additions to the scheduler's stats.
@@ -165,6 +180,91 @@ module GoodJob
       end
 
     private
+
+      #: (Integer) -> Reactor
+      def build_reactor(index)
+        Reactor.new(name: "#{name}-reactor-#{index}", size: shape.fibers_per_reactor, on_error: @on_error,
+                    reload_gate: @reload_gate)
+      end
+
+      # With a reload gate, until shutdown: starts a drain on a reactor that cannot check for a reload itself, and
+      # stops the tasks of a drain that takes too long.
+      #
+      #: () -> void
+      def watch
+        Thread.current.name = "#{name}-reload-watch"
+        # Per reactor slot: the drain whose tasks were stopped, and when a pending reload was last checked for.
+        @stopped_drains = {} #: Hash[Integer, Float]
+        @pending_checked_at = Hash.new(-Float::INFINITY) #: Hash[Integer, Float]
+        until @watch_stop.wait(WATCH_INTERVAL)
+          @reactors.each_with_index do |reactor, index|
+            watch_drain(reactor, index)
+          rescue StandardError => error
+            @on_error.call(error)
+          end
+        end
+      end
+
+      # A reactor checks for a reload before starting each task, but not while it waits for a free slot, nor while a
+      # task that never yields holds its thread; so a busy reactor with a task waiting is checked here too, as is any
+      # busy reactor while another one drains (that one's reload waits for it). A drain gets `kill_timeout` to finish,
+      # then its tasks are stopped, and once `kill_timeout` more has passed the reactor is replaced.
+      #
+      #: (Reactor, Integer) -> void
+      def watch_drain(reactor, index)
+        return unless reactor.alive?
+
+        since = reactor.draining_since
+        return begin_drain_if_pending(reactor, index) if since.nil?
+
+        timeout = @kill_timeout.call
+        return if timeout.nil? || timeout.negative?
+        # Read in this order, so a task started after the drain ended is never taken for one of the drain's.
+        return unless reactor.busy? && reactor.draining_since == since
+
+        escalate_drain(reactor, index, since, timeout)
+      end
+
+      #: (Reactor, Integer, Float, Float | Integer) -> void
+      def escalate_drain(reactor, index, since, timeout)
+        elapsed = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC) - since
+        if elapsed >= 2 * timeout
+          replace(reactor, index)
+        elsif elapsed >= timeout && @stopped_drains[index] != since
+          @stopped_drains[index] = since
+          reactor.stop_draining_tasks(since)
+        end
+      end
+
+      #: (Reactor, Integer) -> void
+      def begin_drain_if_pending(reactor, index)
+        return unless reactor.busy? && (reactor.queued? || @reload_gate.draining?)
+
+        now = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC)
+        return if now - @pending_checked_at[index] < PENDING_CHECK_INTERVAL
+
+        @pending_checked_at[index] = now
+        reactor.begin_drain if @reload_gate.reload_pending?
+      end
+
+      # Kills a reactor whose tasks would not stop, as `kill` does, and puts a fresh one in its place with the tasks it
+      # had not started, unless the executor is shutting down meanwhile.
+      #
+      #: (Reactor, Integer) -> void
+      def replace(reactor, index)
+        reactor.hand_over!
+        abandon(reactor)
+        @mutex.synchronize do
+          next unless @reactors[index].equal?(reactor)
+
+          queued = reactor.take_queued
+          next if @shutting_down
+
+          fresh = build_reactor(index)
+          queued.each { |task, args| fresh.enqueue(task, args) }
+          @reactors[index] = fresh
+        end
+      end
 
       # Kills the reactor's thread, then hands its fibers to `on_abandon`. A failing hook is reported, and the reactor
       # still counts as exited.

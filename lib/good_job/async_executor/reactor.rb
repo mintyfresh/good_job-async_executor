@@ -2,7 +2,7 @@
 # frozen_string_literal: true
 
 require 'async'
-require 'async/semaphore'
+require 'async/condition'
 require 'concurrent'
 
 module GoodJob
@@ -15,6 +15,11 @@ module GoodJob
     #
     # It ends in up to three steps, as the executor needs: `stop` drains it, `stop_tasks` interrupts its tasks at their
     # next yield, and `abandon` kills its thread for tasks that never yield.
+    #
+    # With a `reload_gate` (development code reloading, see `ReloadGate`), the reactor thread holds the reload lock in
+    # shared mode while it has a task running. Before starting each task it checks for a pending reload; if there is
+    # one, it starts nothing more until its running tasks have finished, gives the lock back, and reloads. Without a
+    # gate it never touches the reload lock.
     class Reactor
       # Pushed onto the queue by `stop`: the reactor starts nothing after it and exits once its tasks finish.
       STOP = Object.new.freeze
@@ -22,15 +27,28 @@ module GoodJob
       # Set on every reactor thread, so code running there (eg. `ConnectionCleanup`) can tell it apart.
       THREAD_VARIABLE = :good_job_async_executor_reactor
 
-      #: (name: String, size: Integer, on_error: ^(Exception) -> void) -> void
-      def initialize(name:, size:, on_error:)
+      #: String
+      attr_reader :name
+
+      #: (name: String, size: Integer, on_error: ^(Exception) -> void, ?reload_gate: untyped) -> void
+      def initialize(name:, size:, on_error:, reload_gate: nil)
+        @name = name
         @size = size
         @on_error = on_error
+        @reload_gate = reload_gate
         @queue = Thread::Queue.new
         @in_flight = Concurrent::AtomicFixnum.new(0)
+        # Tasks started and not yet finished. Only the reactor thread changes it.
+        @active = Concurrent::AtomicFixnum.new(0)
         @control = Thread::Queue.new
         @running = [] #: Array[Fiber]
         @running_lock = Thread::Mutex.new
+        @tasks = Set.new #: Set[Async::Task]
+        # The task taken off the queue and not started yet.
+        @pending = nil #: [Proc, Array[untyped]]?
+        # When the current drain for a reload started (monotonic seconds), or nil.
+        @draining_since = Concurrent::AtomicReference.new
+        @handing_over = Concurrent::AtomicBoolean.new
         @abandoning = Concurrent::AtomicBoolean.new
         # Set once the reactor counts as exited: when `run` ends, or, for an abandoned reactor, once its hook is done.
         @exited = Concurrent::Event.new
@@ -50,6 +68,20 @@ module GoodJob
       #: () -> bool
       def full?
         @in_flight.value >= @size * 2
+      end
+
+      # Whether a task is running.
+      #
+      #: () -> bool
+      def busy?
+        @active.value.positive?
+      end
+
+      # Whether a task is waiting to start.
+      #
+      #: () -> bool
+      def queued?
+        @in_flight.value > @active.value
       end
 
       # Queues a task to run on this reactor. Never blocks, so it is safe to call from a fiber on any reactor.
@@ -72,7 +104,55 @@ module GoodJob
       #
       #: () -> void
       def stop_tasks
-        @control << :stop_tasks
+        @control << [:stop_tasks]
+      end
+
+      # When the current drain for a reload started (monotonic seconds), or nil when not draining.
+      #
+      #: () -> Float?
+      def draining_since
+        @draining_since.get
+      end
+
+      # Starts draining for a reload, as the reactor does itself before starting a task, for a reactor that cannot
+      # check (its running task never yields). Returns when the current drain started.
+      #
+      #: () -> Float
+      def begin_drain
+        @draining_since.compare_and_set(nil, monotonic_now)
+        @draining_since.get
+      end
+
+      # Sends `Async::Stop` to every running task, if the drain that started at `since` is still going, and keeps
+      # the reactor running. A task receives the stop at its next yield.
+      #
+      #: (Float) -> void
+      def stop_draining_tasks(since)
+        @control << [:stop_draining_tasks, since]
+      end
+
+      # Readies the reactor to be killed and replaced: it starts nothing more, keeps the tasks it has not started for
+      # `take_queued` instead of dropping them, and stops its tasks as `stop_tasks` does.
+      #
+      # The stop matters even though the thread is about to be killed: a killed fiber whose `ensure` yields (eg. for a
+      # query) can swallow the kill, leaving the thread running the event loop with nothing to end it.
+      #
+      #: () -> void
+      def hand_over!
+        @handing_over.make_true
+        stop_tasks
+      end
+
+      # The tasks a reactor handed over had not started, oldest first. Only for a reactor that is no longer running.
+      #
+      #: () -> Array[[Proc, Array[untyped]]]
+      def take_queued
+        jobs = [@pending].compact
+        until (job = @queue.pop(timeout: 0)).nil?
+          jobs << job unless job.equal?(STOP)
+        end
+        @pending = nil
+        jobs
       end
 
       # The fibers currently running a task.
@@ -127,45 +207,104 @@ module GoodJob
         Thread.current.thread_variable_set(THREAD_VARIABLE, true)
 
         Sync do |root|
-          semaphore = Async::Semaphore.new(@size, parent: root)
-          # Stopping the root stops every task and the loop below, wherever each is waiting. Transient, so it never
-          # keeps a drained reactor from exiting.
-          root.async(transient: true) { root.stop if @control.pop }
+          # Signalled whenever a task finishes.
+          @finished = Async::Condition.new
+          # Transient, so it never keeps a drained reactor from exiting.
+          root.async(transient: true) { control(root) }
 
-          until (job = @queue.pop).equal?(STOP)
-            start(semaphore, *job)
+          until @handing_over.true? || (job = @queue.pop).equal?(STOP)
+            start(root, *job)
           end
         end
       rescue Exception => error # rubocop:disable Lint/RescueException
         report(error)
       ensure
         # Tasks still queued when `stop_tasks` ends the loop never run. The executor refuses new tasks before it stops
-        # a reactor, so nothing is enqueued after this.
-        until @queue.empty?
-          job = @queue.pop
-          @in_flight.decrement unless job.equal?(STOP)
+        # a reactor, so nothing is enqueued after this. A reactor being replaced keeps them for its successor.
+        unless @handing_over.true?
+          until @queue.empty?
+            job = @queue.pop
+            @in_flight.decrement unless job.equal?(STOP)
+          end
         end
+        release_reload_lock
         # An abandoned reactor exits only once its fibers have been handed over.
         @exited.set unless @abandoning.true?
       end
 
-      # Waits for a free slot, then starts the task in its own fiber. The slot taken at `enqueue` is released exactly
-      # once: by the task when it finishes, or here if the task never started.
+      # Runs commands from other threads. Stopping the root stops every task and the loop, wherever each is waiting.
       #
-      #: (Async::Semaphore, Proc, Array[untyped]) -> void
-      def start(semaphore, task, args)
+      #: (Async::Task) -> void
+      def control(root)
+        loop do
+          command, since = @control.pop
+          case command
+          when :stop_tasks
+            return root.stop
+          when :stop_draining_tasks
+            @tasks.to_a.each(&:stop) if since == @draining_since.get
+          end
+        end
+      end
+
+      # Waits for a free slot (and, when a reload is pending, for every running task to finish and the reload), then
+      # starts the task in its own fiber. The slot taken at `enqueue` is released exactly once: by the task when it
+      # finishes, or here if the task never started.
+      #
+      #: (Async::Task, Proc, Array[untyped]) -> void
+      def start(root, task, args)
+        @pending = [task, args]
         started = false
-        semaphore.async do
-          started = true
-          perform(task, args)
+        wait_until { @active.value < @size }
+        drain_and_reload if @reload_gate && (@draining_since.get || @reload_gate.reload_pending?)
+        # A reactor being replaced leaves the task to its successor.
+        return if @handing_over.true?
+
+        take_reload_share
+        begin
+          root.async do
+            started = true
+            @pending = nil
+            perform(task, args)
+          end
+        ensure
+          finish_task unless started
         end
       ensure
+        @pending = nil unless @handing_over.true?
         @in_flight.decrement unless started
+      end
+
+      # Starts nothing until every running task has finished (their `ensure` gives the reload lock back on the last
+      # one), then reloads. The executor stops tasks that take too long.
+      #
+      #: () -> void
+      def drain_and_reload
+        @draining_since.compare_and_set(nil, monotonic_now)
+        gate = @reload_gate
+        gate.draining do
+          gate.instrument_drain(name) { wait_until { @active.value.zero? } }
+          next if @handing_over.true?
+
+          begin
+            gate.reload!
+          rescue StandardError => error
+            report(error)
+          end
+        end
+      ensure
+        @draining_since.set(nil)
+      end
+
+      #: () { () -> bool } -> void
+      def wait_until
+        @finished.wait until yield
       end
 
       #: (Proc, Array[untyped]) -> void
       def perform(task, args)
         @running_lock.synchronize { @running << Fiber.current }
+        @tasks << Async::Task.current
         task.call(*args)
       rescue Async::Stop
         raise
@@ -175,8 +314,41 @@ module GoodJob
         # mirrors concurrent-ruby's own `Worker#run_task`.
         report(error)
       ensure
+        @tasks.delete(Async::Task.current)
         @running_lock.synchronize { @running.delete(Fiber.current) }
         @in_flight.decrement
+        finish_task
+      end
+
+      # Counts a task as running, taking the reload lock for the reactor thread if it is the first. Waits while
+      # another thread unloads.
+      #
+      #: () -> void
+      def take_reload_share
+        @reload_gate.start_running if @reload_gate && @active.value.zero?
+        @active.increment
+      end
+
+      # Counts a task as finished, giving the reload lock back if it was the last.
+      #
+      #: () -> void
+      def finish_task
+        @reload_gate.done_running if @active.decrement.zero? && @reload_gate
+        @finished&.signal
+      end
+
+      # Gives back whatever this thread still holds of the reload lock, however the reactor ended. Nothing else can.
+      #
+      #: () -> void
+      def release_reload_lock
+        @reload_gate&.release_thread
+      rescue Exception => error # rubocop:disable Lint/RescueException
+        report(error)
+      end
+
+      #: () -> Float
+      def monotonic_now
+        ::Process.clock_gettime(::Process::CLOCK_MONOTONIC)
       end
 
       #: (Exception) -> void

@@ -1,0 +1,120 @@
+# typed: true
+# frozen_string_literal: true
+
+require 'concurrent'
+
+module GoodJob
+  module AsyncExecutor
+    # Development code reloading for fiber pools.
+    #
+    # Rails' reload lock (`ActiveSupport::Dependencies.interlock`, a `ShareLock`) tracks its holders by thread. GoodJob
+    # wraps each job in `Rails.application.reloader.wrap`, which under fibers would take the lock, and reload, from one
+    # job's fiber while other jobs on the same reactor thread are mid-perform. So a fiber pool's jobs run inside
+    # `Rails.application.executor.wrap` instead, and each reactor holds the lock in shared mode, on its own thread,
+    # while it has any task running. Before starting a task it checks for a pending reload, and if there is one it
+    # starts nothing more until its running tasks have finished, then lets the reload happen (see `Reactor`).
+    #
+    # Only used when `config.enable_reloading` is on; otherwise the executor never calls anything here.
+    module ReloadGate
+      # Instrumented around a reactor's drain: from when it stops starting tasks until its last task finished.
+      DRAIN_EVENT = 'reload_drain.good_job'
+
+      # Reactors, across every fiber pool in the process, draining or reloading right now.
+      @draining = Concurrent::AtomicFixnum.new(0)
+
+      class << self
+        # Whether the app reloads code, and so fiber pools take the reload lock.
+        #
+        #: () -> bool
+        def enabled?
+          return false unless defined?(::Rails) && ::Rails.respond_to?(:application) && ::Rails.application
+
+          ::Rails.application.config.enable_reloading == true
+        end
+
+        # Whether code has changed and is waiting to be reloaded, by Rails' own check, the one a web request makes.
+        #
+        # A thread waiting to unload went through the same check first, so this covers it too. Once true it stays true
+        # until someone reloads. `ShareLock` exposes no supported way to see its waiters (only the debugging-only
+        # `raw_state`), so this is the only signal used.
+        #
+        #: () -> bool
+        def reload_pending?
+          ::Rails.application.reloader.check! ? true : false
+        end
+
+        # Reloads, as a web request does, if it is still pending: whoever got the unload lock first may already have.
+        # Waits for every other holder of the reload lock to release it.
+        #
+        #: () -> void
+        def reload!
+          ::Rails.application.reloader.wrap { nil }
+        end
+
+        # Runs a job's task within Rails' executor, but not its reloader: the reactor holds the reload lock instead.
+        #
+        #: [T] () { () -> T } -> T
+        def wrap(&block)
+          ::Rails.application.executor.wrap(&block)
+        end
+
+        # Takes the reload lock in shared mode for the current thread, waiting while anyone unloads.
+        #
+        #: () -> void
+        def start_running
+          interlock.start_running
+        end
+
+        # Gives back one share of the reload lock the current thread took.
+        #
+        #: () -> void
+        def done_running
+          interlock.done_running
+        end
+
+        # Gives back every share of the reload lock the current thread still holds. Run as a reactor thread ends,
+        # however it ends, since only the thread that took a share can give it back, and a share left on a dead
+        # thread would keep every reload waiting forever. Shares can be left over when a killed reactor's fibers had
+        # their `ensure` blocks (and with them `executor.wrap`'s) cut short.
+        #
+        # `ShareLock` keeps no public count per thread, so it is read from its `raw_state`.
+        #
+        #: () -> void
+        def release_thread
+          held = interlock.raw_state { |threads| threads.dig(Thread.current, :sharing) }.to_i
+          held.times { interlock.done_running }
+        end
+
+        # Counts a reactor as draining (see `draining?`) for the length of the block.
+        #
+        #: [T] () { () -> T } -> T
+        def draining
+          @draining.increment
+          yield
+        ensure
+          @draining.decrement
+        end
+
+        # Whether any reactor in the process is draining for a reload, or reloading. A reactor reloading waits for
+        # every other holder of the reload lock, so a busy reactor drains too, even with no task waiting.
+        #
+        #: () -> bool
+        def draining?
+          @draining.value.positive?
+        end
+
+        # Instruments a reactor's drain.
+        #
+        #: [T] (String) { () -> T } -> T
+        def instrument_drain(reactor_name, &block)
+          ActiveSupport::Notifications.instrument(DRAIN_EVENT, reactor: reactor_name, &block)
+        end
+
+        #: () -> untyped
+        def interlock
+          ActiveSupport::Dependencies.interlock
+        end
+      end
+    end
+  end
+end
