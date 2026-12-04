@@ -19,6 +19,10 @@ module GoodJob
       # Instrumented around a reactor's drain: from when it stops starting tasks until its last task finished.
       DRAIN_EVENT = 'reload_drain.good_job'
 
+      # Stands in for the reloader instance Rails keeps for a fiber in a reloader's wrap. Rails only checks that one is
+      # there, or calls `complete!` on it when resetting a lost one.
+      ACTIVE_RELOADER = Object.new.tap { |marker| marker.define_singleton_method(:complete!) { nil } }.freeze
+
       # Reactors, across every fiber pool in the process, draining or reloading right now.
       @draining = Concurrent::AtomicFixnum.new(0)
 
@@ -51,11 +55,18 @@ module GoodJob
           ::Rails.application.reloader.wrap { nil }
         end
 
-        # Runs a job's task within Rails' executor, but not its reloader: the reactor holds the reload lock instead.
+        # Runs a job's task within Rails' executor, but not its reloader: the reactor holds the reload lock instead, and
+        # only the reactor reloads.
+        #
+        # Active Job wraps every `execute` in `Rails.application.reloader.wrap` too, which would check for changes and
+        # unload right here, on the reactor thread. That thread already holds the only share, so unloading would not
+        # wait for the other jobs on it. So the reloader is marked active for this fiber, which makes every
+        # `reloader.wrap` inside it run its block directly, as it does when nested in a reloader's own wrap.
+        # `active_key` is `:nodoc:` in Rails 8.1, but it is how `Reloader.active?` (and so `wrap`) decides.
         #
         #: [T] () { () -> T } -> T
         def wrap(&block)
-          ::Rails.application.executor.wrap(&block)
+          ::Rails.application.executor.wrap { within_reloader(&block) }
         end
 
         # Takes the reload lock in shared mode for the current thread, waiting while anyone unloads.
@@ -108,6 +119,22 @@ module GoodJob
         #: [T] (String) { () -> T } -> T
         def instrument_drain(reactor_name, &block)
           ActiveSupport::Notifications.instrument(DRAIN_EVENT, reactor: reactor_name, &block)
+        end
+
+        # Runs the block with the app's reloader counted as active for the current fiber, unless it already is.
+        #
+        #: [T] () { () -> T } -> T
+        def within_reloader
+          state = ActiveSupport::IsolatedExecutionState
+          key = ::Rails.application.reloader.active_key
+          return yield if state.key?(key)
+
+          state[key] = ACTIVE_RELOADER
+          begin
+            yield
+          ensure
+            state.delete(key)
+          end
         end
 
         #: () -> untyped

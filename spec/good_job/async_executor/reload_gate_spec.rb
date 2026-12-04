@@ -270,6 +270,81 @@ RSpec.describe GoodJob::AsyncExecutor::ReloadGate do
     end
   end
 
+  describe 'failures around a reload' do
+    subject(:executor) do
+      GoodJob::AsyncExecutor::Executor.new(shape:, name: 'gate-pool', reload_gate:, kill_timeout: -> { kill_timeout },
+                                           on_error: -> (error) { errors << error })
+    end
+
+    let(:errors) { Thread::Queue.new }
+
+    it 'reports a failing reload check, treats it as nothing pending, and keeps the reactor running',
+       :aggregate_failures do
+      calls = Concurrent::AtomicFixnum.new
+      allow(described_class).to receive(:reload_pending?) do
+        raise Errno::ENOENT, 'app/jobs/gone.rb' if calls.increment == 1
+
+        false
+      end
+      ran = Thread::Queue.new
+      2.times { |index| executor.post { ran << index } }
+
+      wait_until { ran.size == 2 }
+      expect(errors.pop(timeout: 0)).to be_a(Errno::ENOENT)
+      expect(executor).to have_attributes(running?: true, ready_worker_count: 3)
+    end
+
+    it 'still drains and reloads when a drain subscriber raises', :aggregate_failures do
+      subscriber = ActiveSupport::Notifications.subscribe(described_class::DRAIN_EVENT) { raise 'subscriber boom' }
+      log = Thread::Queue.new
+      post_sleeper(log, :first)
+      wait_until { log.size == 1 }
+
+      pending.make_true
+      executor.post { log << [:second, :started, now] }
+      sleep 0.1
+      expect(log.size).to eq(1)
+
+      release.make_true
+      wait_until { log.size == 3 }
+      expect(Array.new(3) { log.pop }.map { |label, event, _| [label, event] })
+        .to eq([%i[first started], %i[first finished], %i[second started]])
+      expect(reloads.size).to eq(1)
+      expect(errors.pop(timeout: 0).message).to eq('subscriber boom')
+      expect(executor).to be_running
+    ensure
+      ActiveSupport::Notifications.unsubscribe(subscriber)
+    end
+
+    it 'is never handed over for replacement while it reloads', :aggregate_failures do
+      reloading = Concurrent::Event.new
+      finish_reload = Concurrent::Event.new
+      allow(described_class).to receive(:reload!) do
+        reloading.set
+        finish_reload.wait(5)
+        reloads << [Thread.current, shares(Thread.current)]
+        pending.make_false
+      end
+      log = Thread::Queue.new
+      post_sleeper(log, :first)
+      wait_until { log.size == 1 }
+      pending.make_true
+      executor.post { log << [:second, :started, now] }
+      reactor = executor.instance_variable_get(:@reactors).first
+      wait_until { reactor.draining_since }
+      since = reactor.draining_since
+
+      release.make_true
+      expect(reloading.wait(2)).to be(true)
+
+      expect(reactor.hand_over_if_stuck!(since)).to be(false)
+      finish_reload.set
+      wait_until { log.size == 3 }
+      expect(reactor).to be_alive
+      expect(abandoned).to be_empty
+    end
+  end
+
   describe 'every way a reactor ends' do
     let(:shape_string) { '1x2f' }
 

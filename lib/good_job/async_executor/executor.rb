@@ -229,7 +229,7 @@ module GoodJob
       def escalate_drain(reactor, index, since, timeout)
         elapsed = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC) - since
         if elapsed >= 2 * timeout
-          replace(reactor, index)
+          replace(reactor, index, since)
         elsif elapsed >= timeout && @stopped_drains[index] != since
           @stopped_drains[index] = since
           reactor.stop_draining_tasks(since)
@@ -248,11 +248,13 @@ module GoodJob
       end
 
       # Kills a reactor whose tasks would not stop, as `kill` does, and puts a fresh one in its place with the tasks it
-      # had not started, unless the executor is shutting down meanwhile.
+      # had not started, unless the executor is shutting down meanwhile. Nothing happens if the drain's tasks finished
+      # (or it started reloading) since they were last checked.
       #
-      #: (Reactor, Integer) -> void
-      def replace(reactor, index)
-        reactor.hand_over!
+      #: (Reactor, Integer, Float) -> void
+      def replace(reactor, index, since)
+        return unless reactor.hand_over_if_stuck!(since)
+
         abandon(reactor)
         @mutex.synchronize do
           next unless @reactors[index].equal?(reactor)

@@ -172,6 +172,29 @@ if ENV[RELOADABLE_DIR_VARIABLE]
       expect(JobLog.of(:probe_quick).pluck(:own_version)).to eq([2, 2])
     end
 
+    # Active Job wraps each job in the reloader as well. The reactor's own check is made to miss the change here, as
+    # it does when the change lands between that check and the job's `execute` (eg. during GoodJob's dequeue query), so
+    # only that inner wrap could reload.
+    it "never reloads from inside a job fiber, through Active Job's own reloader wrap", :aggregate_failures do
+      allow(GoodJob::AsyncExecutor::ReloadGate).to receive(:reload_pending?).and_return(false)
+      start_capsule(queues: 'io:20f')
+      enqueue_all(Array.new(3) { probe(:nap, 0.9) })
+      wait_until { JobLog.of(:probe_started).size == 3 }
+
+      ReloadProbe.write(2)
+      enqueue_all([probe(:quick)])
+      wait_until(timeout: 10) { JobLog.of(:probe_nap).size == 3 && JobLog.of(:probe_quick).size == 1 }
+
+      expect(JobLog.of(:probe_nap)).to all(include(loaded_before: true, loaded_after: true, unloading_after: false,
+                                                   current_version: 1, same_class: true))
+      expect(JobLog.of(:probe_quick).first[:own_version]).to eq(1)
+
+      allow(GoodJob::AsyncExecutor::ReloadGate).to receive(:reload_pending?).and_call_original
+      enqueue_all([probe(:quick)])
+      wait_until { JobLog.of(:probe_quick).size == 2 }
+      expect(JobLog.of(:probe_quick).last[:own_version]).to eq(2)
+    end
+
     it 'never drains a reactor when nothing changed', :aggregate_failures do
       drains = Concurrent::AtomicFixnum.new
       subscriber = ActiveSupport::Notifications.subscribe('reload_drain.good_job') { drains.increment }

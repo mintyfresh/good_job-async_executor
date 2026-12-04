@@ -180,7 +180,9 @@ Only active when `config.enable_reloading` is on. In production the reload lock 
 1. **Holding the lock.** Each reactor thread holds the reload lock in shared mode while it has at least one job
    running, and releases it when it has none. The reactor thread is genuinely the holder, so a web request that wants
    to reload waits until that reactor is idle. Job fibers run inside `executor.wrap`, not `reloader.wrap`, so they
-   don't take the lock themselves.
+   never reload. Rails' executor hook still takes a share for each job fiber, but nested inside the reactor's own
+   share, so it never waits. Active Job's own `reloader.wrap` around each job runs its block directly, because the
+   reloader is marked active for the job's fiber; only the reactor reloads.
 2. **Draining.** Before starting each new job, the reactor checks whether code has changed (the reloader's check) or
    another thread is waiting to unload. If either is true, it stops starting new jobs; queued tasks wait.
 3. **Reloading.** When the reactor's in-flight count reaches zero, it releases the lock and the reload runs, either by
@@ -193,7 +195,11 @@ Only active when `config.enable_reloading` is on. In production the reload lock 
 Tests:
 - A code change is picked up by fiber jobs after in-flight jobs finish.
 - A web-request reload in `:async` mode never unloads code under a running fiber job.
-- A job stuck in a loop is interrupted after the drain timeout, then retried on reloaded code.
+- A job stuck in a loop is interrupted after the drain timeout, then retried on reloaded code. For a job that yields,
+  within `shutdown_timeout` + 1s of the change. For a job that never yields, the spec allows 2 x `shutdown_timeout` +
+  5s *(relaxed from 1.5s)*: it is stopped only by killing its reactor, after `shutdown_timeout` more, and noticing the
+  change takes longer too, because the reloader's check stats each watched file and every stat waits for Ruby's lock
+  behind the spinning thread (2-4s in all on the dummy app).
 - A reactor with no code changes never drains.
 
 ### Observability
