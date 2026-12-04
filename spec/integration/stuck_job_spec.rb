@@ -28,12 +28,18 @@ RSpec.describe 'Jobs stuck at shutdown' do
     with_observer_connection { |connection| connection.exec_params(sql, params).getvalue(0, 0).to_i }
   end
 
+  # Advisory locks are cluster-wide in pg_locks; this restricts them to the current database.
+  def in_current_database
+    'database = (SELECT oid FROM pg_database WHERE datname = current_database())'
+  end
+
   # Session advisory locks on `key` (a single bigint key, as `pg_advisory_lock(key)` takes), or on anything.
   def advisory_locks(key: nil)
-    return observe("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'") unless key
+    return observe("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND #{in_current_database}") unless key
 
     observe(<<~SQL.squish, key >> 32, key & 0xFFFFFFFF)
-      SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND classid = $1 AND objid = $2 AND objsubid = 1
+      SELECT count(*) FROM pg_locks
+      WHERE locktype = 'advisory' AND #{in_current_database} AND classid = $1 AND objid = $2 AND objsubid = 1
     SQL
   end
 
