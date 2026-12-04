@@ -9,6 +9,7 @@ require 'good_job/async_executor/reactor'
 require 'good_job/async_executor/executor'
 require 'good_job/async_executor/connection_cleanup'
 require 'good_job/async_executor/configuration_extension'
+require 'good_job/async_executor/log_subscriber_extension'
 require 'good_job/async_executor/multi_scheduler_extension'
 require 'good_job/async_executor/scheduler_extension'
 
@@ -21,3 +22,4 @@ end
 GoodJob::Configuration.prepend(GoodJob::AsyncExecutor::ConfigurationExtension)
 GoodJob::MultiScheduler.singleton_class.prepend(GoodJob::AsyncExecutor::MultiSchedulerExtension)
 GoodJob::Scheduler.prepend(GoodJob::AsyncExecutor::SchedulerExtension)
+GoodJob::LogSubscriber.prepend(GoodJob::AsyncExecutor::LogSubscriberExtension)

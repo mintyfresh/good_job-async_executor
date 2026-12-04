@@ -58,6 +58,73 @@ RSpec.describe 'GoodJob with fiber queue groups' do
     end
   end
 
+  # Shapes reach GoodJob's schedulers by position, so any drift must fail loudly rather than run a fiber segment on
+  # threads.
+  describe 'handing shapes to schedulers' do
+    let(:extension) { GoodJob::AsyncExecutor::MultiSchedulerExtension }
+    let(:shape) { GoodJob::AsyncExecutor::QueueShape.parse('5f', default_threads: 1) }
+    let(:built) { [] }
+
+    after :each do
+      built.each { |scheduler| scheduler.shutdown(timeout: 5) }
+      GoodJob::Scheduler.prune(*built)
+    end
+
+    def build_scheduler(queue_name)
+      GoodJob::Scheduler.new(GoodJob::JobPerformer.new(queue_name)).tap { |scheduler| built << scheduler }
+    end
+
+    it 'gives each scheduler the shape of its own segment' do
+      extension.with_pending_shapes([['io', shape], ['cpu', nil]]) do
+        build_scheduler('io')
+        build_scheduler('cpu')
+      end
+
+      expect(built.map(&:fiber_pool?)).to eq([true, false])
+    end
+
+    it 'raises when a scheduler is built for another segment than the next' do
+      expect { extension.with_pending_shapes([['io', shape], ['cpu', nil]]) { build_scheduler('cpu') } }
+        .to raise_error(GoodJob::AsyncExecutor::Error, /queues="cpu" where queues="io" was expected/)
+    end
+
+    it 'raises when a segment gets no scheduler' do
+      expect { extension.with_pending_shapes([['io', shape], ['cpu', nil]]) { build_scheduler('io') } }
+        .to raise_error(GoodJob::AsyncExecutor::Error, /no scheduler for queues=cpu/)
+    end
+
+    it 'raises when more schedulers are built than segments' do
+      expect { extension.with_pending_shapes([['io', shape]]) { build_scheduler('io') && build_scheduler('cpu') } }
+        .to raise_error(GoodJob::AsyncExecutor::Error, /more schedulers than segments/)
+    end
+
+    it 'puts an outer call back after a nested one' do
+      extension.with_pending_shapes([['io', shape], ['cpu', nil]]) do
+        build_scheduler('io')
+        extension.with_pending_shapes([['inner', nil]]) { build_scheduler('inner') }
+        build_scheduler('cpu')
+      end
+
+      expect(built.map(&:fiber_pool?)).to eq([true, false, false])
+    end
+  end
+
+  it 'logs the fiber shape when a fiber scheduler starts' do
+    log = StringIO.new
+    GoodJob::LogSubscriber.loggers << ActiveSupport::Logger.new(log)
+    GoodJob::LogSubscriber.reset_logger
+    configuration = good_job_configuration(queues: 'io:2x5f;cpu:2', lock_strategy: :skiplocked)
+
+    GoodJob::MultiScheduler.from_configuration(configuration, capsule: GoodJob::Capsule.new(configuration:))
+      .shutdown(timeout: 5)
+
+    expect(log.string).to include('started scheduler with queues=io max_fibers=10 reactors=2.')
+    expect(log.string).to include('started scheduler with queues=cpu max_threads=2.')
+  ensure
+    GoodJob::LogSubscriber.loggers.pop
+    GoodJob::LogSubscriber.reset_logger
+  end
+
   describe 'running jobs' do
     it 'runs 200 sleeping jobs on 200 fibers at once' do
       warm_up(connections: 210)

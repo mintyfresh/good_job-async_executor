@@ -22,23 +22,70 @@ module GoodJob
     # fails: it closes the connection under it, which is what unsticks it (its next read fails), and Postgres ends the
     # session either way.
     module ConnectionCleanup
-      # Prepended to ActiveRecord's `ConnectionPool`.
+      # Prepended to ActiveRecord's `ConnectionPool`. A connection given back by a reactor thread being killed is in an
+      # unknown state (its fiber's `ensure` blocks were cut short), so it is closed rather than handed to the next
+      # caller. Every other thread goes straight to ActiveRecord.
+      #
+      # `active_record-async_connection_pool` overrides `checkin` too, and detaches the raw connection there, resetting
+      # it over the network and returning it to its raw pool. Whichever of the two is prepended last runs first, and
+      # that order is up to the app. So this guard also takes over `release_connection` (which the pool gem leaves
+      # alone, and through which Rails' executor and `with_connection` give connections back), and `RawPoolGuard` is
+      # prepended onto the pool gem's own module, so a direct `checkin` is caught before the gem's either way.
       module CheckinGuard
-        # A connection checked in from a reactor thread being killed is in an unknown state (its fiber's `ensure`
-        # blocks were cut short), so it is closed rather than handed to the next caller.
-        #
         #: (untyped) -> void
         def checkin(conn)
-          return super if @pinned_connection.equal?(conn) || !ConnectionCleanup.killed_reactor_thread?
+          super unless ConnectionCleanup.discarded_on_checkin?(self, conn)
+        end
 
-          ConnectionCleanup.discard(self, conn)
-        rescue StandardError
-          # Out of the pool either way. Raising here would cut short the rest of the dying fiber's `ensure` blocks.
-          nil
+        #: (?untyped) -> bool?
+        def release_connection(existing_lease = nil)
+          return super unless ConnectionCleanup.killed_reactor_thread?
+          return if discarded?
+
+          conn = connection_lease.release
+          return false unless conn
+
+          checkin(conn) unless ConnectionCleanup.discarded_on_checkin?(self, conn)
+          true
+        end
+      end
+
+      # Prepended to the pool gem's `PoolExtension`, so it runs before that module's `checkin`.
+      module RawPoolGuard
+        #: (untyped) -> void
+        def checkin(conn)
+          super unless ConnectionCleanup.discarded_on_checkin?(self, conn)
         end
       end
 
       class << self
+        # Prepends `RawPoolGuard` onto the pool gem's `PoolExtension`, once the gem is loaded. Safe to call repeatedly.
+        #
+        #: () -> void
+        def install_raw_pool_guard
+          return unless defined?(ActiveRecord::AsyncConnectionPool::PoolExtension)
+          return if ActiveRecord::AsyncConnectionPool::PoolExtension <= RawPoolGuard
+
+          ActiveRecord::AsyncConnectionPool::PoolExtension.prepend(RawPoolGuard)
+        end
+
+        # Closes and removes the connection instead of checking it in, if this is a reactor thread being killed.
+        # Never raises: the connection is out of the pool either way, and raising would cut short the rest of the
+        # dying fiber's `ensure` blocks.
+        #
+        #: (untyped, untyped) -> bool
+        def discarded_on_checkin?(pool, conn)
+          return false unless killed_reactor_thread?
+          return false if pool.instance_variable_get(:@pinned_connection).equal?(conn)
+
+          begin
+            discard(pool, conn)
+          rescue StandardError
+            nil
+          end
+          true
+        end
+
         # Closes every connection leased by one of the fibers and takes it out of its pool. Fibers that are dead or
         # hold nothing are skipped. Every connection is attempted; the first error is raised afterwards.
         #
@@ -74,8 +121,9 @@ module GoodJob
         #
         #: () -> bool
         def killed_reactor_thread?
+          # The thread variable first: it is false on every other thread, and `status` allocates a String.
           thread = Thread.current
-          thread.status == 'aborting' && thread.thread_variable_get(Reactor::THREAD_VARIABLE) == true
+          thread.thread_variable_get(Reactor::THREAD_VARIABLE) == true && thread.status == 'aborting'
         end
 
       private
@@ -140,4 +188,5 @@ end
 
 ActiveSupport.on_load(:active_record) do
   ActiveRecord::ConnectionAdapters::ConnectionPool.prepend(GoodJob::AsyncExecutor::ConnectionCleanup::CheckinGuard)
+  GoodJob::AsyncExecutor::ConnectionCleanup.install_raw_pool_guard
 end

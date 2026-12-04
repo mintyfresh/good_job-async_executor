@@ -26,7 +26,7 @@ RSpec.describe GoodJob::AsyncExecutor::ConnectionCleanup do
   # A suspended fiber that leased a connection from `model`'s pool and holds a session advisory lock on it.
   def locking_fiber(model)
     fiber = Fiber.new do
-      model.lease_connection.select_value("SELECT pg_advisory_lock(#{lock_key})")
+      model.lease_connection.execute("SELECT pg_advisory_lock(#{lock_key})")
       Fiber.yield
     end
     fiber.resume
@@ -77,13 +77,14 @@ RSpec.describe GoodJob::AsyncExecutor::ConnectionCleanup do
     end
   end
 
-  # Leases a connection, locks on it, and parks in a block that checks the connection back in on the way out, as
-  # Rails' executor does, on a thread that is then killed. Returns the adapter it used.
-  def kill_thread_holding_connection(reactor:)
+  # Takes a connection from `pool`, locks on it, and parks until its thread is killed, giving the connection back on
+  # the way out: through `release_connection`, as Rails' executor and `with_connection` do, or a direct `checkin`.
+  # Returns the adapter it used.
+  def kill_thread_holding_connection(reactor:, pool: ActiveRecord::Base.connection_pool, via: :release_connection)
     leased = Thread::Queue.new
     thread = Thread.new do
       Thread.current.thread_variable_set(GoodJob::AsyncExecutor::Reactor::THREAD_VARIABLE, true) if reactor
-      ActiveRecord::Base.connection_pool.with_connection do |connection|
+      hold_connection(pool, via) do |connection|
         connection.execute("SELECT pg_advisory_lock(#{lock_key})")
         leased << connection
         sleep
@@ -95,11 +96,29 @@ RSpec.describe GoodJob::AsyncExecutor::ConnectionCleanup do
     adapter
   end
 
+  def hold_connection(pool, via, &)
+    return pool.with_connection(&) if via == :release_connection
+
+    connection = pool.checkout
+    begin
+      yield connection
+    ensure
+      pool.checkin(connection)
+    end
+  end
+
   describe 'a connection checked in while a thread is killed' do
     let(:pool) { ActiveRecord::Base.connection_pool }
 
     it 'is closed and removed when the thread is a reactor' do
       adapter = kill_thread_holding_connection(reactor: true)
+
+      expect(advisory_locks).to eq(0)
+      expect(pool.connections).not_to include(adapter)
+    end
+
+    it 'is closed and removed on a direct checkin too' do
+      adapter = kill_thread_holding_connection(reactor: true, via: :checkin)
 
       expect(advisory_locks).to eq(0)
       expect(pool.connections).not_to include(adapter)
@@ -113,6 +132,47 @@ RSpec.describe GoodJob::AsyncExecutor::ConnectionCleanup do
     ensure
       pool.remove(adapter)
       adapter.disconnect!
+    end
+
+    # The guard is on every pool in every app loading the gem, so it must leave ActiveRecord's own errors alone.
+    it 'lets errors from a checkin on any other thread through' do
+      fiber = locking_fiber(ActiveRecord::Base)
+      adapter = leased_by(pool, fiber).first
+
+      expect { pool.checkin(adapter) }.to raise_error(ActiveRecord::ActiveRecordError, /owned by a different/)
+    ensure
+      described_class.release([fiber]) if fiber
+    end
+
+    context 'with active_record-async_connection_pool', if: defined?(ActiveRecord::AsyncConnectionPool) do
+      let(:pool) { RawPoolRecord.connection_pool }
+
+      before :each do
+        RawPoolRecord.establish_connection(
+          ActiveRecord::Base.connection_db_config.configuration_hash.merge(raw_pool: true, max_raw_connections: 2)
+        )
+      end
+
+      after :each do
+        RawPoolRecord.remove_connection
+      end
+
+      it 'runs before the pool gem checks a connection in, whichever was prepended last' do
+        ancestors = ActiveRecord::ConnectionAdapters::ConnectionPool.ancestors
+
+        expect(ancestors.index(described_class::RawPoolGuard))
+          .to be < ancestors.index(ActiveRecord::AsyncConnectionPool::PoolExtension)
+      end
+
+      %i[release_connection checkin].each do |via|
+        it "closes the raw connection instead of returning it to the raw pool (#{via})" do
+          adapter = kill_thread_holding_connection(reactor: true, pool:, via:)
+
+          expect(advisory_locks).to eq(0)
+          expect(pool.connections).not_to include(adapter)
+          expect(pool.raw_pool.stat).to include(busy: 0, idle: 0)
+        end
+      end
     end
   end
 

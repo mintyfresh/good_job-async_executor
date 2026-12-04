@@ -26,7 +26,7 @@ module GoodJob
       #
       #: (untyped, ?async_shape: QueueShape?, **untyped) -> void
       def initialize(performer, async_shape: nil, **options)
-        async_shape ||= MultiSchedulerExtension.take_pending_shape
+        async_shape ||= MultiSchedulerExtension.take_pending_shape(performer.respond_to?(:name) ? performer.name : nil)
         @async_shape = async_shape&.fibers? ? async_shape : nil
         options[:max_threads] = @async_shape.max_concurrency if @async_shape
         super(performer, **options)
@@ -61,6 +61,8 @@ module GoodJob
         @executor_options[:name] = @name
         check_isolation!
         warn_about_lock_strategy
+        # The pool gem may have loaded after this gem; it has by the time a fiber pool starts.
+        ConnectionCleanup.install_raw_pool_guard
 
         register_instance
         payload = { performer_name: performer.name, max_threads: shape.max_concurrency, reactors: shape.reactors,
