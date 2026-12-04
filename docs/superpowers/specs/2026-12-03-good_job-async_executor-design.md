@@ -192,6 +192,10 @@ Only active when `config.enable_reloading` is on. In production the reload lock 
    connections), so a job stuck in an infinite loop can't block reloading forever. The interrupted jobs are retried
    after the reload, on the new code.
 
+Limitation: child fibers a job spawns do not inherit the flag that marks the reloader as active for the job's fiber, so
+a `reloader.wrap` or an Active Job `execute` inside one can reopen the race (a reload from a fiber while other jobs on
+the reactor are mid-perform). Development only.
+
 Tests:
 - A code change is picked up by fiber jobs after in-flight jobs finish.
 - A web-request reload in `:async` mode never unloads code under a running fiber job.
@@ -212,8 +216,9 @@ Tests:
 ### Packaging
 
 - A gem, `good_job-async_executor`. Its dependencies:
-  - `good_job` `>= 4.20, < 5`. 4.19 made execution state fiber-safe and 4.20 added pipe-delimited subprocess pools;
-    raise the floor further if the contract spec fails on 4.20. *(Claude's call.)*
+  - `good_job` `>= 4.23, < 5`. 4.19 made execution state fiber-safe and 4.20 added pipe-delimited subprocess pools;
+    4.23 is the floor because it added the instance registry (`register_instance`) that the fiber scheduler calls;
+    4.20 to 4.22 lack it. *(Claude's call.)*
   - `async` (>= 2);
   - `activesupport >= 8.1`, for fiber isolation.
 - Layout, RuboCop, CI shape and inline RBS style follow the user's other gems and

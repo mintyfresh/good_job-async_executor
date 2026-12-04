@@ -12,7 +12,7 @@ A prepend on `GoodJob::Scheduler#create_executor` swaps in `GoodJob::AsyncExecut
 A GoodJob-specific layer adds the isolation guard, lock-strategy warning, the connection cleanup on kill and the
 development reload gate.
 
-**Tech Stack:** Ruby >= 3.3, good_job `>= 4.20, < 5`, async >= 2, activesupport >= 8.1, concurrent-ruby (via
+**Tech Stack:** Ruby >= 3.3, good_job `>= 4.23, < 5`, async >= 2, activesupport >= 8.1, concurrent-ruby (via
 good_job), PostgreSQL 18, RSpec, RuboCop, Tapioca inline RBS, falcon (test), active_record-async_connection_pool
 (test).
 
@@ -22,7 +22,7 @@ good_job), PostgreSQL 18, RSpec, RuboCop, Tapioca inline RBS, falcon (test), act
 
 - Gem `good_job-async_executor`, namespace `GoodJob::AsyncExecutor`.
 - `required_ruby_version >= 3.3`.
-- Runtime dependencies: `good_job` (`>= 4.20, < 5`), `async` (`>= 2`), `activesupport` (`>= 8.1`). No runtime
+- Runtime dependencies: `good_job` (`>= 4.23, < 5`), `async` (`>= 2`), `activesupport` (`>= 8.1`). No runtime
   dependency on `active_record-async_connection_pool` or `falcon`.
 - Queue segment counts:
   - `N` stays threads.
