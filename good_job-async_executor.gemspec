@@ -23,7 +23,8 @@ Gem::Specification.new do |spec|
     Dir['lib/**/*', 'MIT-LICENSE', 'Rakefile', 'README.md']
   end
 
-  spec.add_dependency 'activesupport', '>= 8.1'
+  # Relies on Rails internals marked :nodoc: (IsolatedExecutionState, the reloader's active_key, ShareLock#raw_state).
+  spec.add_dependency 'activesupport', '>= 8.1', '< 8.2'
   spec.add_dependency 'async', '>= 2'
   # 4.23 added the instance registry (`register_instance`) that the fiber scheduler's `create_executor` calls.
   spec.add_dependency 'good_job', '>= 4.23', '< 5'

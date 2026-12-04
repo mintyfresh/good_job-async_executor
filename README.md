@@ -7,7 +7,7 @@ Requires:
 
 - Ruby >= 3.3
 - good_job >= 4.23, < 5 (4.20 to 4.22 lack APIs this gem uses)
-- activesupport >= 8.1
+- activesupport >= 8.1, < 8.2 (it relies on Rails internals that may change in any minor release)
 - async >= 2
 - PostgreSQL (GoodJob is Postgres-only)
 
