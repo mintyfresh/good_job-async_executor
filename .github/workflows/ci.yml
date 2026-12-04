@@ -98,13 +98,13 @@ jobs:
           --health-timeout 5s
           --health-retries 5
 
-    # Every GoodJob minor the gemspec allows, since the gem leans on GoodJob internals (see the contract spec).
+    # The oldest GoodJob minor the gemspec allows, since the gem leans on GoodJob internals (see the contract spec). The
+    # newest is what the RSpec job resolves, on the same Ruby as this one.
     strategy:
       fail-fast: false
       matrix:
         gemfile:
           - good_job_4_23
-          - good_job_latest
 
     env:
       BUNDLE_GEMFILE: ${{ github.workspace }}/gemfiles/${{ matrix.gemfile }}.gemfile
@@ -137,7 +137,7 @@ jobs:
         run: bin/rspec
 
   falcon:
-    name: Falcon
+    name: Falcon (${{ matrix.gemfile }})
     runs-on: ubuntu-latest
 
     services:
@@ -155,7 +155,15 @@ jobs:
           --health-timeout 5s
           --health-retries 5
 
+    strategy:
+      fail-fast: false
+      matrix:
+        gemfile:
+          - good_job_4_23
+          - good_job_latest
+
     env:
+      BUNDLE_GEMFILE: ${{ github.workspace }}/gemfiles/${{ matrix.gemfile }}.gemfile
       RAILS_ENV: test
       DATABASE_HOST: 127.0.0.1
       DATABASE_PORT: 5432

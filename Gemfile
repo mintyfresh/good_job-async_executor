@@ -23,8 +23,7 @@ gem 'tapioca', require: false
 # The recommended companion gem. Unpublished for now, so it is used from a sibling checkout when there is one; its
 # examples skip without it.
 group :test do
-  # spec/falcon runs spec/falcon_app under a real Falcon server, and drives it with async-http.
-  gem 'async-http'
+  # spec/falcon runs spec/falcon_app under a real Falcon server, and drives it with Net::HTTP.
   gem 'falcon'
 
   pool_gem_path = File.expand_path('../active_record-async_connection_pool', __dir__)
