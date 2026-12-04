@@ -19,6 +19,9 @@ module GoodJob
       # Pushed onto the queue by `stop`: the reactor starts nothing after it and exits once its tasks finish.
       STOP = Object.new.freeze
 
+      # Set on every reactor thread, so code running there (eg. `ConnectionCleanup`) can tell it apart.
+      THREAD_VARIABLE = :good_job_async_executor_reactor
+
       #: (name: String, size: Integer, on_error: ^(Exception) -> void) -> void
       def initialize(name:, size:, on_error:)
         @size = size
@@ -121,6 +124,7 @@ module GoodJob
       #: (String) -> void
       def run(name)
         Thread.current.name = name
+        Thread.current.thread_variable_set(THREAD_VARIABLE, true)
 
         Sync do |root|
           semaphore = Async::Semaphore.new(@size, parent: root)

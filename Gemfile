@@ -19,3 +19,10 @@ gem 'rubocop-rails', require: false
 gem 'rubocop-rspec', require: false
 gem 'rubocop-rspec_rails', require: false
 gem 'tapioca', require: false
+
+# The recommended companion gem. Unpublished for now, so it is used from a sibling checkout when there is one; its
+# examples skip without it.
+group :test do
+  pool_gem_path = File.expand_path('../active_record-async_connection_pool', __dir__)
+  gem 'active_record-async_connection_pool', path: pool_gem_path if File.directory?(pool_gem_path)
+end

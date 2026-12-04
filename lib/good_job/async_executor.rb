@@ -7,9 +7,17 @@ require 'good_job/async_executor/errors'
 require 'good_job/async_executor/queue_shape'
 require 'good_job/async_executor/reactor'
 require 'good_job/async_executor/executor'
+require 'good_job/async_executor/connection_cleanup'
+require 'good_job/async_executor/configuration_extension'
+require 'good_job/async_executor/multi_scheduler_extension'
+require 'good_job/async_executor/scheduler_extension'
 
 module GoodJob
   # Runs chosen GoodJob queue groups as fibers on reactor threads.
   module AsyncExecutor
   end
 end
+
+GoodJob::Configuration.prepend(GoodJob::AsyncExecutor::ConfigurationExtension)
+GoodJob::MultiScheduler.singleton_class.prepend(GoodJob::AsyncExecutor::MultiSchedulerExtension)
+GoodJob::Scheduler.prepend(GoodJob::AsyncExecutor::SchedulerExtension)

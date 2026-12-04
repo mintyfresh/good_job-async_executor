@@ -1,7 +1,8 @@
 default: &default
   adapter: postgresql
   encoding: unicode
-  pool: <%= ENV.fetch('RAILS_MAX_THREADS', 5) %>
+  # Fiber pools lease one adapter per in-flight job.
+  pool: <%= ENV.fetch('DATABASE_POOL', 300) %>
   timeout: 5000
   host: <%= ENV.fetch('DATABASE_HOST', '127.0.0.1') %>
   port: <%= ENV.fetch('DATABASE_PORT', 5436) %>

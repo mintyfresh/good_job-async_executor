@@ -1,6 +1,8 @@
 services:
   postgres:
     image: postgres:18
+    # Fiber pools without the connection pool gem hold one session per in-flight job.
+    command: postgres -c max_connections=400
     environment:
       POSTGRES_USER: good_job_async_executor
       POSTGRES_PASSWORD: good_job_async_executor

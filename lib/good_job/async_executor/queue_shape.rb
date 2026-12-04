@@ -10,7 +10,8 @@ module GoodJob
     # Parsed from GoodJob's queue count string: `"5"` is five threads, `"500f"` is 500 fibers on one reactor and
     # `"5x100f"` is 100 fibers on each of five reactors.
     class QueueShape < Data.define(:threads, :reactors, :fibers_per_reactor)
-      FIBER_SUFFIX = /\A\s*(?:\d+x)?\d+f\s*\z/
+      # Case-insensitive, so `100F` is refused too rather than read by `to_i` as 100 threads.
+      FIBER_SUFFIX = /\A\s*(?:\d+x)?\d+f\s*\z/i
       SHAPE = /\A(?:(?<threads>\d+)|(?:(?<reactors>\d+)x)?(?<fibers>\d+)f)\z/
 
       class << self
@@ -25,7 +26,7 @@ module GoodJob
 
         # Fiber suffixes only make sense in a queue string, so settings that take a plain number reject them.
         #
-        #: (String?, setting: String) -> nil
+        #: (untyped, setting: String) -> nil
         def reject_fiber_suffix!(value, setting:)
           return unless FIBER_SUFFIX.match?(value.to_s)
 

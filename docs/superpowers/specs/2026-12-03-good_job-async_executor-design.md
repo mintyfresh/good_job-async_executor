@@ -150,11 +150,14 @@ contract spec.
     a working scheduler, but out of order and possibly cut short (a yield inside a cancelled fiber's `ensure`
     re-raises the cancel), and they may check out or reconnect a session while unwinding. So `kill` snapshots the
     reactor's running fibers, kills the thread, waits a short bounded grace for it to die, and only then, before the
-    pool reports itself stopped, closes every database connection those fibers still hold. Nothing uses those
-    connections concurrently by then. With `active_record-async_connection_pool`, their
-    raw entries are dropped; without it, their leased adapters are disconnected and removed from the pool. Closing the
-    session makes Postgres release that session's advisory locks and roll back any open transaction, so no job stays
-    locked.
+    pool reports itself stopped, closes every database connection those fibers still hold, found by their owner at
+    that moment. Nothing uses those connections concurrently by then, unless the 0.5s grace runs out, in which case
+    closing the connection is what unsticks the dying thread. A connection the unwinding fibers check back in (Rails'
+    executor does, often before GoodJob's own `ensure` could unlock the job) is closed and removed instead of
+    returning to the pool, since its session may still hold the job's locks. With `active_record-async_connection_pool`,
+    their raw entries are dropped; without it, their leased adapters are disconnected and removed from the pool.
+    Closing the session makes Postgres release that session's advisory locks and roll back any open transaction, so no
+    job stays locked.
   - **The jobs themselves** end up as they would after a process crash, and GoodJob's existing interrupted-job handling
     applies on the next pickup.
   - The pool then reports itself terminated, so `wait_for_termination` returns.

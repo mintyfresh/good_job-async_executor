@@ -59,6 +59,13 @@ RSpec.describe GoodJob::AsyncExecutor::QueueShape do
         .to raise_error(ArgumentError, /GOOD_JOB_THREADS/)
     end
 
+    it 'raises for an upper-case fiber suffix' do
+      expect { described_class.reject_fiber_suffix!('100F', setting: 'GOOD_JOB_THREADS') }
+        .to raise_error(ArgumentError, /GOOD_JOB_THREADS/)
+      expect { described_class.reject_fiber_suffix!('5X100F', setting: 'GOOD_JOB_THREADS') }
+        .to raise_error(ArgumentError, /GOOD_JOB_THREADS/)
+    end
+
     it 'returns nil for a plain number' do
       expect(described_class.reject_fiber_suffix!('100', setting: 'GOOD_JOB_THREADS')).to be_nil
     end

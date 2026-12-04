@@ -120,6 +120,22 @@ RSpec/ExampleLength:
     - "spec/good_job/async_executor/executor_spec.rb"
     - "spec/good_job/async_executor/executor_shutdown_spec.rb"
     - "spec/good_job/async_executor/reactor_spec.rb"
+    - "spec/good_job/async_executor/connection_cleanup_spec.rb"
+    - "spec/good_job/async_executor/integration_spec.rb"
+
+# These describe how the gem works with GoodJob as a whole, not one class.
+RSpec/DescribeClass:
+  Exclude:
+    - "spec/good_job/async_executor/contract_spec.rb"
+    - "spec/good_job/async_executor/integration_spec.rb"
+
+# End-to-end examples check several outcomes of one expensive run.
+RSpec/MultipleExpectations:
+  Exclude:
+    - "spec/good_job/async_executor/connection_cleanup_spec.rb"
+    - "spec/good_job/async_executor/contract_spec.rb"
+    - "spec/good_job/async_executor/integration_spec.rb"
+    - "spec/good_job/async_executor/queue_shape_spec.rb"
 
 RSpec/HookArgument:
   EnforcedStyle: each

@@ -1,0 +1,116 @@
+# typed: true
+# frozen_string_literal: true
+
+require 'good_job/async_executor/connection_cleanup'
+require 'good_job/async_executor/errors'
+require 'good_job/async_executor/executor'
+require 'good_job/async_executor/multi_scheduler_extension'
+
+module GoodJob
+  module AsyncExecutor
+    # Prepended to `GoodJob::Scheduler`. A scheduler given a fiber `async_shape:` runs its tasks on an `Executor`
+    # instead of GoodJob's thread pool; everything else about it (polling, caching, task blocks, shutdown) is GoodJob's.
+    # Without a fiber shape, nothing changes.
+    #
+    # Seam: GoodJob's `create_task` block (unchanged here) wraps each job in `Rails.application.reloader.wrap`. A later
+    # change makes fiber schedulers (`fiber_pool?`) use `Rails.application.executor.wrap` instead while reloading is
+    # enabled, with the reactor holding the reload lock; it belongs in a `create_task` override here.
+    module SchedulerExtension
+      LOCK_STRATEGIES_HOLDING_SESSIONS = %i[advisory hybrid].freeze
+
+      #: QueueShape?
+      attr_reader :async_shape
+
+      # `async_shape:` is a `QueueShape`. When omitted, the shape `MultiScheduler.from_configuration` parsed for this
+      # scheduler's segment, if any, is used.
+      #
+      #: (untyped, ?async_shape: QueueShape?, **untyped) -> void
+      def initialize(performer, async_shape: nil, **options)
+        async_shape ||= MultiSchedulerExtension.take_pending_shape
+        @async_shape = async_shape&.fibers? ? async_shape : nil
+        options[:max_threads] = @async_shape.max_concurrency if @async_shape
+        super(performer, **options)
+      end
+
+      # Whether this scheduler runs its jobs as fibers.
+      #
+      #: () -> bool
+      def fiber_pool?
+        !@async_shape.nil?
+      end
+
+      # GoodJob's stats, counting fibers as threads, plus `reactors` and `fibers_per_reactor`.
+      #
+      #: () -> Hash[Symbol, untyped]
+      def stats
+        fiber_pool? ? super.merge!(executor.stats_extras) : super
+      end
+
+    private
+
+      # For a fiber shape, mirrors GoodJob's `create_executor` with the fiber executor in place of the thread pool.
+      # It runs again on every restart.
+      #
+      #: () -> void
+      def create_executor
+        return super unless fiber_pool?
+
+        shape = @async_shape #: as !nil
+        @name = "GoodJob::Scheduler(queues=#{performer.name} max_fibers=#{shape.max_concurrency} " \
+                "reactors=#{shape.reactors})"
+        @executor_options[:name] = @name
+        check_isolation!
+        warn_about_lock_strategy
+
+        register_instance
+        payload = { performer_name: performer.name, max_threads: shape.max_concurrency, reactors: shape.reactors,
+                    fibers_per_reactor: shape.fibers_per_reactor, }
+        instrument('scheduler_create_pool', payload) do
+          @timer_set = GoodJob::Scheduler::TimerSet.new
+          @executor = Executor.new(shape:, name: @name,
+                                   kill_timeout: -> { GoodJob.configuration.shutdown_timeout },
+                                   on_abandon: ConnectionCleanup.method(:release))
+        end
+      end
+
+      # Every job keeps its state (`GoodJob::CurrentThread`, ActiveRecord leases, `Current` attributes) in Rails'
+      # isolated execution state, which fibers on one reactor thread would share under thread isolation.
+      #
+      #: () -> void
+      def check_isolation!
+        level = ActiveSupport::IsolatedExecutionState.isolation_level
+        return if level == :fiber
+
+        raise IsolationError,
+              "#{name} runs jobs as fibers, which needs per-fiber state, but the isolation level is " \
+              "#{level.inspect}. Set config.active_support.isolation_level = :fiber."
+      end
+
+      # Advisory locks are session locks, so each in-flight job holds a database connection for its whole run. Logged
+      # once per scheduler, not on every restart.
+      #
+      #: () -> void
+      def warn_about_lock_strategy
+        return if @async_lock_strategy_warned
+
+        @async_lock_strategy_warned = true
+        strategy = lock_strategy
+        return unless LOCK_STRATEGIES_HOLDING_SESSIONS.include?(strategy)
+
+        GoodJob.logger.warn(
+          "#{name} runs jobs as fibers under the #{strategy.inspect} lock strategy, whose advisory locks hold a " \
+          'database connection for every in-flight job. Consider lock_strategy :skiplocked.'
+        )
+      end
+
+      # The lock strategy of the capsule this scheduler's performer works for.
+      #
+      #: () -> Symbol?
+      def lock_strategy
+        capsule = performer.instance_variable_get(:@capsule)
+        configuration = capsule.respond_to?(:configuration) ? capsule.configuration : GoodJob.configuration
+        configuration.respond_to?(:lock_strategy) ? configuration.lock_strategy : :advisory
+      end
+    end
+  end
+end

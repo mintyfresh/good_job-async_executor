@@ -1,0 +1,180 @@
+# frozen_string_literal: true
+
+require 'rails_helper'
+require 'stringio'
+
+RSpec.describe 'GoodJob with fiber queue groups' do
+  include GoodJobHelpers
+
+  # Counts session advisory locks on `key` (a single bigint key) from outside the app's pools.
+  def advisory_locks_on(key)
+    connection = PG.connect(**ActiveRecord::Base.connection_db_config.configuration_hash
+                                .slice(:host, :port, :user, :password, :dbname), user: ActiveRecord::Base.connection_db_config.configuration_hash[:username],
+                                                                                 dbname: ActiveRecord::Base.connection_db_config.database)
+    connection.exec_params(<<~SQL.squish, [key >> 32, key & 0xFFFFFFFF]).getvalue(0, 0).to_i
+      SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND classid = $1 AND objid = $2 AND objsubid = 1
+    SQL
+  ensure
+    connection&.close
+  end
+
+  # Pays one-time costs before a timed run, so it times running jobs concurrently: I18n loads its translations on
+  # first use, and each new Postgres connection spends a few milliseconds of CPU on SCRAM authentication, which
+  # serialises on a reactor thread.
+  def warm_up(connections:)
+    I18n.available_locales
+    pool = ActiveRecord::Base.connection_pool
+    Array.new(connections) { pool.checkout.tap(&:verify!) }.each { |connection| pool.checkin(connection) }
+  end
+
+  describe 'parsing the queue string' do
+    let(:configuration) { good_job_configuration(queues:, threads: 4) }
+    let(:queues) { 'io:2x5f;cpu:2;default' }
+    let(:multi_scheduler) do
+      GoodJob::MultiScheduler.from_configuration(configuration, capsule: GoodJob::Capsule.new(configuration:))
+    end
+
+    after :each do
+      multi_scheduler&.shutdown(timeout: 5)
+    end
+
+    it 'gives fiber segments a fiber executor and leaves the others as GoodJob builds them' do
+      stats = multi_scheduler.schedulers.map(&:stats)
+
+      expect(stats[0]).to include(queues: 'io', max_threads: 10, reactors: 2, fibers_per_reactor: 5)
+      expect(stats[1]).to include(queues: 'cpu', max_threads: 2)
+      expect(stats[2]).to include(queues: 'default', max_threads: 4)
+      expect(stats[1..]).to all(satisfy { |scheduler_stats| !scheduler_stats.key?(:reactors) })
+    end
+
+    context 'with a malformed count' do
+      let(:multi_scheduler) { nil }
+
+      it 'raises naming the segment' do
+        expect do
+          GoodJob::MultiScheduler.from_configuration(good_job_configuration(queues: 'io:5x;cpu:2'))
+        end.to raise_error(ArgumentError, /io:5x/)
+      end
+    end
+  end
+
+  describe 'running jobs' do
+    it 'runs 200 sleeping jobs on 200 fibers at once' do
+      warm_up(connections: 210)
+      enqueue_all(Array.new(200) { SleepJob.new(0.5) })
+      started = now
+      start_capsule(queues: 'io:200f;cpu:2', lock_strategy: :skiplocked)
+
+      wait_until(timeout: 10) { JobLog.of(:sleep).size == 200 }
+
+      expect(now - started).to be < 2
+      expect(JobLog.of(:sleep).pluck(:thread)).to all(include('-reactor-'))
+    end
+
+    it 'runs thread segment jobs on GoodJob threads, not reactors' do
+      enqueue_all(Array.new(5) { CpuJob.new })
+      start_capsule(queues: 'io:200f;cpu:2', lock_strategy: :skiplocked)
+
+      wait_until { JobLog.of(:cpu).size == 5 }
+
+      threads = JobLog.of(:cpu).pluck(:thread)
+      expect(threads).to all(include('queues=cpu max_threads=2'))
+      expect(threads).not_to include(a_string_including('-reactor-'))
+    end
+  end
+
+  describe 'guards' do
+    it 'refuses a fiber count in GOOD_JOB_THREADS' do
+      configuration = GoodJob::Configuration.new({}, env: { 'GOOD_JOB_THREADS' => '100f' })
+
+      expect { configuration.threads }.to raise_error(ArgumentError, /GOOD_JOB_THREADS/)
+      expect { configuration.max_threads }.to raise_error(ArgumentError, /GOOD_JOB_THREADS/)
+      expect { GoodJob::MultiScheduler.from_configuration(configuration) }
+        .to raise_error(ArgumentError, /GOOD_JOB_THREADS/)
+    end
+
+    it 'refuses a fiber count in the threads option' do
+      configuration = GoodJob::Configuration.new({ max_threads: '5x10F' })
+
+      expect { configuration.max_threads }.to raise_error(ArgumentError, /max_threads/)
+    end
+
+    it 'raises IsolationError for a fiber segment under thread isolation' do
+      ActiveRecord::Base.connection_handler.clear_active_connections!
+      ActiveSupport::IsolatedExecutionState.isolation_level = :thread
+      configuration = good_job_configuration(queues: 'io:5f')
+
+      expect { GoodJob::MultiScheduler.from_configuration(configuration, capsule: GoodJob::Capsule.new(configuration:)) }
+        .to raise_error(GoodJob::AsyncExecutor::IsolationError, /isolation_level = :fiber/)
+    ensure
+      ActiveSupport::IsolatedExecutionState.isolation_level = :fiber
+    end
+
+    it 'does not check isolation for thread segments' do
+      ActiveRecord::Base.connection_handler.clear_active_connections!
+      ActiveSupport::IsolatedExecutionState.isolation_level = :thread
+      configuration = good_job_configuration(queues: 'cpu:2')
+
+      multi_scheduler = GoodJob::MultiScheduler.from_configuration(configuration,
+                                                                   capsule: GoodJob::Capsule.new(configuration:))
+      expect(multi_scheduler.schedulers.size).to eq(1)
+      multi_scheduler.shutdown(timeout: 5)
+    ensure
+      ActiveSupport::IsolatedExecutionState.isolation_level = :fiber
+    end
+
+    it 'warns once per fiber scheduler under the advisory lock strategy' do
+      log = StringIO.new
+      saved_logger = GoodJob.logger
+      GoodJob.logger = ActiveSupport::Logger.new(log)
+      configuration = good_job_configuration(queues: 'io:5f;cpu:2', lock_strategy: :advisory)
+
+      multi_scheduler = GoodJob::MultiScheduler.from_configuration(configuration,
+                                                                   capsule: GoodJob::Capsule.new(configuration:))
+      multi_scheduler.restart
+      multi_scheduler.shutdown(timeout: 5)
+
+      expect(log.string.scan('skiplocked').size).to eq(1)
+      expect(log.string).to include('queues=io max_fibers=5 reactors=1')
+    ensure
+      GoodJob.logger = saved_logger
+    end
+
+    it 'does not warn under the skiplocked lock strategy' do
+      log = StringIO.new
+      saved_logger = GoodJob.logger
+      GoodJob.logger = ActiveSupport::Logger.new(log)
+      configuration = good_job_configuration(queues: 'io:5f', lock_strategy: :skiplocked)
+
+      GoodJob::MultiScheduler.from_configuration(configuration, capsule: GoodJob::Capsule.new(configuration:))
+        .shutdown(timeout: 5)
+
+      expect(log.string).not_to include('skiplocked')
+    ensure
+      GoodJob.logger = saved_logger
+    end
+  end
+
+  describe 'restarting after a kill escalation' do
+    it 'runs new jobs and leaves no lock held by the killed job' do
+      start_capsule(queues: 'io:20f', shutdown_timeout: 0.5, lock_strategy: :advisory)
+      stuck = StuckJob.perform_later(4242)
+      wait_until { JobLog.of(:stuck).any? }
+      expect(advisory_locks_on(4242)).to eq(1)
+
+      started = now
+      GoodJob.shutdown(timeout: 0.5)
+      expect(now - started).to be < 3
+      GoodJob.restart
+
+      SleepJob.perform_later(0)
+      wait_until { JobLog.of(:sleep).any? && JobLog.of(:stuck_rerun).any? }
+
+      expect(advisory_locks_on(4242)).to eq(0)
+      expect(GoodJob::Job.find(stuck.provider_job_id || stuck.job_id)).not_to be_advisory_locked
+      killed_fiber = JobLog.of(:stuck).first[:fiber]
+      owners = ActiveRecord::Base.connection_handler.connection_pool_list.flat_map(&:connections).map(&:owner)
+      expect(owners).not_to include(killed_fiber)
+    end
+  end
+end
