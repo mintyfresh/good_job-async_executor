@@ -4,10 +4,14 @@
 module JobLog
   ENTRIES = Concurrent::Array.new
 
+  # Set by `GoodJobCli` for `good_job start` subprocesses, which print each entry for the spec to read.
+  PRINT = ENV['GOOD_JOB_ASYNC_EXECUTOR_TEST_JOBS'].present?
+
   class << self
     #: (Symbol, **untyped) -> void
     def record(kind, **details)
       ENTRIES << { kind:, thread: Thread.current.name, **details }
+      $stdout.puts("JOB_LOG #{kind} pid=#{Process.pid} thread=#{Thread.current.name}") if PRINT
     end
 
     #: (Symbol) -> Array[Hash[Symbol, untyped]]
@@ -53,5 +57,83 @@ class StuckJob < ApplicationJob
     ActiveRecord::Base.lease_connection.execute("SELECT pg_advisory_lock(#{Integer(lock_key)})")
     JobLog.record(:stuck, fiber: Fiber.current)
     loop { nil }
+  end
+end
+
+# Per-job state a job sets and reads back, to show fibers on one reactor never share it.
+class JobCurrent < ActiveSupport::CurrentAttributes
+  attribute :marker
+end
+
+# Sets its own `JobCurrent.marker`, waits until `peers` jobs (itself included) have started, so they are all in flight
+# at once, then reads the marker and GoodJob's current job back.
+class StateJob < ApplicationJob
+  queue_as :io
+
+  def perform(marker, peers)
+    JobCurrent.marker = marker
+    before = [JobCurrent.marker, GoodJob::CurrentThread.job&.active_job_id]
+    JobLog.record(:state_started, marker:)
+    500.times do
+      break if JobLog.of(:state_started).size >= peers
+
+      sleep 0.01
+    end
+    after = [JobCurrent.marker, GoodJob::CurrentThread.job&.active_job_id]
+    JobLog.record(:state, marker:, job_id:, before:, after:, overlapped: JobLog.of(:state_started).size >= peers)
+  end
+end
+
+# At most one runs at a time; it records when it ran.
+class LimitedJob < ApplicationJob
+  include GoodJob::ActiveJobExtensions::Concurrency
+
+  queue_as :io
+  # Deprecated in favour of labelled rules, but still the API most apps use.
+  GoodJob.deprecator.silence { good_job_control_concurrency_with(perform_limit: 1, key: 'limited_job') }
+
+  def perform(seconds)
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    sleep(seconds)
+    JobLog.record(:limited, started:, finished: Process.clock_gettime(Process::CLOCK_MONOTONIC))
+  end
+end
+
+# Raises on its first attempt and succeeds on the retry.
+class FlakyJob < ApplicationJob
+  queue_as :io
+  retry_on RuntimeError, wait: 0, attempts: 2
+
+  def perform
+    JobLog.record(:flaky, attempt: executions)
+    raise 'flaky failure' if executions == 1
+  end
+end
+
+class BatchCallbackJob < ApplicationJob
+  queue_as :io
+
+  def perform(_batch, params)
+    JobLog.record(:batch_callback, event: params[:event])
+  end
+end
+
+class CronProbeJob < ApplicationJob
+  queue_as :io
+
+  def perform
+    JobLog.record(:cron)
+  end
+end
+
+# Runs a query, sleeps, then runs another, so its database connection is idle in between.
+class QueryJob < ApplicationJob
+  queue_as :io
+
+  def perform(seconds)
+    ActiveRecord::Base.lease_connection.select_value('SELECT 1')
+    sleep(seconds)
+    ActiveRecord::Base.lease_connection.select_value('SELECT 1')
+    JobLog.record(:query)
   end
 end

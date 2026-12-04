@@ -6,6 +6,11 @@ module GoodJobHelpers
     Process.clock_gettime(Process::CLOCK_MONOTONIC)
   end
 
+  # Prints a measurement in the spec output when REPORT_TIMINGS is set, so timing assertions' margins can be checked.
+  def report_timing(message)
+    RSpec.configuration.reporter.message("  #{message}") if ENV['REPORT_TIMINGS']
+  end
+
   # Polls until the block is truthy, failing after the timeout.
   def wait_until(timeout: 5)
     deadline = now + timeout
