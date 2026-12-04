@@ -54,6 +54,16 @@ module GoodJob
 
       private
 
+        #: () -> void
+        def initialize_draining
+          # When the current drain for a reload started (monotonic seconds), or nil.
+          @draining_since = Concurrent::AtomicReference.new
+          @handing_over = Concurrent::AtomicBoolean.new
+          # Held briefly to decide, atomically, between reloading and being handed over to a replacement.
+          @replacement_lock = Thread::Mutex.new
+          @reloading = false
+        end
+
         # Starts nothing until every running task has finished (their `ensure` gives the reload lock back on the last
         # one), then reloads. The executor stops tasks that take too long.
         #

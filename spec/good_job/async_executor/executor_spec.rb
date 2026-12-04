@@ -223,30 +223,51 @@ RSpec.describe GoodJob::AsyncExecutor::Executor do
       wait_until { !thread.alive? }
     end
 
+    # A reactor's loop can die (eg. a FiberError at very high fiber counts). For `Mf` that would stop the segment for
+    # good, so a fresh reactor takes its place at once.
     context 'with other reactors alive' do
       let(:shape_string) { '2x1f' }
 
-      it 'reports the error and sends new work only to the live reactors', :aggregate_failures do
+      it 'reports the error, replaces the reactor, and keeps serving on every reactor', :aggregate_failures do
         crash_reactor(0)
 
-        expect(errors.pop.message).to eq('reactor crashed')
-        expect(executor).to be_running
-        expect(executor.ready_worker_count).to eq(1)
-        threads = Array.new(5) { Concurrent::Future.new(executor:) { Thread.current.name }.execute.value(1) }
-        expect(threads.uniq).to eq(['test-pool-reactor-1'])
+        expect(errors.pop(timeout: 1).message).to eq('reactor crashed')
+        expect(errors.pop(timeout: 1)).to be_a(GoodJob::AsyncExecutor::Error)
+          .and(have_attributes(message: 'test-pool-reactor-0 exited unexpectedly and was replaced'))
+        expect(executor).to have_attributes(running?: true, ready_worker_count: 2)
+        started = Thread::Queue.new
+        2.times { post_blocker(started) }
+        wait_until { started.size == 2 }
+        expect(Array.new(2) { started.pop.name }).to contain_exactly('test-pool-reactor-0', 'test-pool-reactor-1')
       end
     end
 
     context 'with no reactors alive' do
       let(:shape_string) { '1x1f' }
 
-      it 'reports itself shut down and refuses work', :aggregate_failures do
+      it 'replaces the reactor, so the pool keeps running', :aggregate_failures do
+        crash_reactor(0)
+        wait_until { errors.size == 2 }
+
+        expect(executor).to have_attributes(running?: true, shuttingdown?: false, shutdown?: false)
+        expect(Concurrent::Future.new(executor:) { Thread.current.name }.execute.value(1)).to eq('test-pool-reactor-0')
+      end
+    end
+
+    context 'when shutting down' do
+      let(:shape_string) { '1x1f' }
+
+      it 'does not replace it', :aggregate_failures do
+        gate = Thread::Queue.new
+        gates << gate
+        executor.post { gate.pop }
+        wait_until { executor.running_fibers.size == 1 }
+        executor.shutdown
         crash_reactor(0)
 
-        expect(executor).to have_attributes(running?: false, shuttingdown?: false, shutdown?: true)
-        expect(executor.post { nil }).to be(false)
-        expect(executor.ready_worker_count).to eq(0)
-        expect(executor.wait_for_termination(1)).to be(true)
+        expect(errors.pop(timeout: 1).message).to eq('reactor crashed')
+        expect(errors.pop(timeout: 0.2)).to be_nil
+        expect(executor).to have_attributes(running?: false, shutdown?: true)
       end
     end
   end

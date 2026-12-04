@@ -1,6 +1,7 @@
 # typed: true
 # frozen_string_literal: true
 
+require 'good_job/async_executor/errors'
 require 'good_job/async_executor/queue_shape'
 require 'good_job/async_executor/reactor'
 
@@ -211,7 +212,7 @@ module GoodJob
       #: (Integer) -> Reactor
       def build_reactor(index)
         Reactor.new(name: "#{name}-reactor-#{index}", size: shape.fibers_per_reactor, on_error: @on_error,
-                    reload_gate: @reload_gate)
+                    reload_gate: @reload_gate, on_crash: -> (reactor) { replace_crashed(reactor) })
       end
 
       # With a reload gate, until shutdown: starts a drain on a reactor that cannot check for a reload itself, and
@@ -284,16 +285,35 @@ module GoodJob
         after_abandon = report_errors { @on_replace.call(reactor.running_fibers) }
         abandon(reactor)
         report_errors { after_abandon&.call }
-        @mutex.synchronize do
-          next unless @reactors[index].equal?(reactor)
+        @mutex.synchronize { install_fresh(index, reactor) if @reactors[index].equal?(reactor) }
+      end
 
-          queued = reactor.take_queued
-          next if @shutting_down
+      # Puts a fresh reactor in place of one whose loop failed, unless shutting down. Called from the dead reactor's
+      # thread as it ends.
+      #
+      #: (Reactor) -> void
+      def replace_crashed(reactor)
+        replaced = @mutex.synchronize do
+          index = @reactors.index { |candidate| candidate.equal?(reactor) }
+          next false if index.nil? || @shutting_down || @pid != ::Process.pid
 
-          fresh = build_reactor(index)
-          queued.each { |task, args| fresh.enqueue(task, args) }
-          @reactors[index] = fresh
+          install_fresh(index, reactor)
         end
+        @on_error.call(Error.new("#{reactor.name} exited unexpectedly and was replaced")) if replaced
+      end
+
+      # Puts a fresh reactor at `index` in place of `old`, which no longer runs, with the tasks `old` had not started.
+      # Must hold the mutex. False, dropping those tasks, when shutting down.
+      #
+      #: (Integer, Reactor) -> bool
+      def install_fresh(index, old) # rubocop:disable Naming/PredicateMethod
+        queued = old.take_queued
+        return false if @shutting_down
+
+        fresh = build_reactor(index)
+        queued.each { |task, args| fresh.enqueue(task, args) }
+        @reactors[index] = fresh
+        true
       end
 
       # Kills the reactor's thread, then hands its fibers to `on_abandon`. A failing hook is reported, and the reactor

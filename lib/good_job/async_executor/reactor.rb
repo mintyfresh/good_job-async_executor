@@ -33,11 +33,20 @@ module GoodJob
       #: String
       attr_reader :name
 
-      #: (name: String, size: Integer, on_error: ^(Exception) -> void, ?reload_gate: untyped) -> void
-      def initialize(name:, size:, on_error:, reload_gate: nil)
+      # `on_crash` is called with the reactor, from its dying thread, once it has exited because its loop failed (not
+      # when stopped, stopped for kill, handed over or abandoned).
+      #
+      # @rbs name: String
+      # @rbs size: Integer
+      # @rbs on_error: ^(Exception) -> void
+      # @rbs reload_gate: untyped
+      # @rbs on_crash: (^(Reactor) -> void)?
+      # @rbs return: void
+      def initialize(name:, size:, on_error:, reload_gate: nil, on_crash: nil)
         @name = name
         @size = size
         @on_error = on_error
+        @on_crash = on_crash
         @reload_gate = reload_gate
         @queue = Thread::Queue.new
         @in_flight = Concurrent::AtomicFixnum.new(0)
@@ -49,12 +58,7 @@ module GoodJob
         @tasks = Set.new #: Set[Async::Task]
         # The task taken off the queue and not started yet.
         @pending = nil #: [Proc, Array[untyped]]?
-        # When the current drain for a reload started (monotonic seconds), or nil.
-        @draining_since = Concurrent::AtomicReference.new
-        @handing_over = Concurrent::AtomicBoolean.new
-        # Held briefly to decide, atomically, between reloading and being handed over to a replacement.
-        @replacement_lock = Thread::Mutex.new
-        @reloading = false
+        initialize_draining
         @abandoning = Concurrent::AtomicBoolean.new
         # Set once the reactor counts as exited: when `run` ends, or, for an abandoned reactor, once its hook is done.
         @exited = Concurrent::Event.new
@@ -181,7 +185,7 @@ module GoodJob
 
     private
 
-      # A reactor that fails reports why and exits; the executor stops sending it work once its thread is dead.
+      # A reactor that fails reports why and exits, then calls `on_crash` so the executor can replace it.
       #
       #: (String) -> void
       def run(name)
@@ -199,19 +203,36 @@ module GoodJob
           end
         end
       rescue Exception => error # rubocop:disable Lint/RescueException
+        @crashed = true
         report(error)
       ensure
-        # Tasks still queued when `stop_tasks` ends the loop never run. The executor refuses new tasks before it stops
-        # a reactor, so nothing is enqueued after this. A reactor being replaced keeps them for its successor.
-        unless @handing_over.true?
-          until @queue.empty?
-            job = @queue.pop
-            @in_flight.decrement unless job.equal?(STOP)
-          end
-        end
+        drop_queued unless @handing_over.true?
         release_reload_lock
         # An abandoned reactor exits only once its fibers have been handed over.
         @exited.set unless @abandoning.true?
+        crashed if @crashed
+      end
+
+      # Tasks still queued when `stop_tasks` ends the loop never run. The executor refuses new tasks before it stops a
+      # reactor, so nothing is enqueued after this. A reactor being replaced keeps them for its successor instead.
+      #
+      #: () -> void
+      def drop_queued
+        until @queue.empty?
+          job = @queue.pop
+          @in_flight.decrement unless job.equal?(STOP)
+        end
+      end
+
+      # Tells the executor the loop failed, unless the reactor was being handed over or abandoned meanwhile.
+      #
+      #: () -> void
+      def crashed
+        return if @on_crash.nil? || @handing_over.true? || @abandoning.true?
+
+        @on_crash.call(self)
+      rescue Exception => error # rubocop:disable Lint/RescueException
+        report(error)
       end
 
       # Runs commands from other threads. Stopping the root stops every task and the loop, wherever each is waiting.

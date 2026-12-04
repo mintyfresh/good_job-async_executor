@@ -215,6 +215,9 @@ Instrumented with `ActiveSupport::Notifications`:
 
 ## Limitations
 
+- A reactor whose own loop fails (eg. a `FiberError` at very high fiber counts) is reported to
+  `GoodJob.on_thread_error`, with a `GoodJob::AsyncExecutor::Error` saying it was replaced, and a fresh reactor takes
+  its place. Jobs queued on it but not started are dropped, and picked up again by GoodJob's polling.
 - CPU-bound jobs, and C extensions that block the thread without yielding (`mysql2`, and others), stall the whole
   reactor, since fibers only switch when a job waits. Keep them on thread queues, or use `NxMf` to contain them.
 - Rails per-request state (such as `ActiveSupport::CurrentAttributes`) is not propagated to the child fibers a job

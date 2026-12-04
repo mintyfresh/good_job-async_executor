@@ -490,7 +490,7 @@ RSpec.describe GoodJob::AsyncExecutor::ReloadGate do
 
       let(:errors) { Thread::Queue.new }
 
-      it 'releases the share', :aggregate_failures do
+      it 'releases the share, and the reactor is replaced', :aggregate_failures do
         gate = Concurrent::Event.new
         lock = interlock
         executor.post do
@@ -502,7 +502,7 @@ RSpec.describe GoodJob::AsyncExecutor::ReloadGate do
         executor.post { nil }
 
         expect(errors.pop(timeout: 2)&.message).to eq('reactor boom')
-        wait_until { executor.shutdown? }
+        expect(errors.pop(timeout: 2)&.message).to eq('gate-pool-reactor-0 exited unexpectedly and was replaced')
         expect(sharers).to be_empty
         expect(unloadable?).to be(true)
       end
