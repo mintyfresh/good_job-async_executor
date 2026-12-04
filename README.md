@@ -145,13 +145,16 @@ The kill never hangs. Its grace is the `shutdown_timeout` of the capsule the poo
 (`GoodJob::AsyncExecutor::Executor::DEFAULT_KILL_GRACE`).
 
 - GoodJob itself waits `shutdown_timeout` before it kills, so a stuck job can hold up shutdown for about twice
-  `shutdown_timeout`. Size your orchestrator's termination grace period accordingly.
+  `shutdown_timeout`, plus up to 0.5 seconds for each stuck reactor (they are killed one after another, each given
+  that long to die). Size your orchestrator's termination grace period accordingly.
 - With the default `shutdown_timeout` of -1, `GoodJob.shutdown` waits for jobs forever and never kills, as on threads.
   Only a caller that passes a timeout (`GoodJob.shutdown(timeout: 0)`, `GoodJob.restart(timeout: 0)`) makes GoodJob
   kill, and then a stuck job gets the 5 second grace before its reactor is killed.
 - After a hard kill under `:skiplocked` or `:hybrid`, the killed jobs come back only after the process has exited and
   about five minutes have passed. That is GoodJob's behaviour, and it is the same on threads.
-- GoodJob 4.24.1: `GoodJob.restart(timeout: positive)` raises. Call `GoodJob.shutdown` and then `GoodJob.restart`.
+- `GoodJob.restart(timeout: positive)` raises `ArgumentError` in every supported GoodJob version, with or without this
+  gem (GoodJob passes `timeout: nil` to `Scheduler#restart`). Call `GoodJob.shutdown(timeout:)` and then
+  `GoodJob.restart`.
 
 ## Development reloading
 
