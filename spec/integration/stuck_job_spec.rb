@@ -126,16 +126,18 @@ RSpec.describe 'Jobs stuck at shutdown' do
     [naps, stuck]
   end
 
+  # The session is checked first: a backend can still hold its advisory locks for a moment after its client closed it.
   def after_shutdown(naps, stuck, key)
     pid = JobLog.of(:stuck).first[:pid]
+    session_closed = session_closed?(pid)
     {
       pid:,
+      session_closed_after_shutdown: session_closed,
       stuck_after_shutdown: job_state(stuck.job_id),
       naps_after_shutdown: naps.map { |nap| job_state(nap.job_id) },
       own_lock_after_shutdown: advisory_locks(key:),
       job_lock_after_shutdown: GoodJob::Job.find(stuck.job_id).advisory_locked?,
       advisory_locks_after_shutdown: advisory_locks,
-      session_closed_after_shutdown: session_closed?(pid),
     }
   end
 

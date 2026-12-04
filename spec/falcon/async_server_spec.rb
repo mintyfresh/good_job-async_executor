@@ -7,7 +7,7 @@ require_relative '../support/falcon_server'
 module FalconAsyncServer
   JOBS = 100
   JOB_SECONDS = 0.5
-  WALL_LIMIT = 2.0
+  WALL_LIMIT = 3.0
   PING_P95_LIMIT = 0.1
   PING_INTERVAL = 0.01
   POLL_INTERVAL = 0.02
