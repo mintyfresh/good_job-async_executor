@@ -44,9 +44,16 @@ class CpuJob < ApplicationJob
 end
 
 # The first time it runs, takes a session advisory lock of its own, then spins without ever yielding, so only killing
-# its reactor stops it. Run again (picked up after the kill), it returns at once.
+# its reactor (or thread) stops it. It records the database session it locked on. Run again (picked up after the
+# kill), it returns at once.
 class StuckJob < ApplicationJob
   queue_as :io
+
+  class << self
+    # Set by specs once they are done, so a loop nothing killed ends instead of spinning on. A plain attribute, as
+    # a lock could yield to the fiber scheduler.
+    attr_accessor :released
+  end
 
   def perform(lock_key)
     if JobLog.of(:stuck).any?
@@ -54,9 +61,26 @@ class StuckJob < ApplicationJob
       return
     end
 
-    ActiveRecord::Base.lease_connection.execute("SELECT pg_advisory_lock(#{Integer(lock_key)})")
-    JobLog.record(:stuck, fiber: Fiber.current)
-    loop { nil }
+    connection = ActiveRecord::Base.lease_connection
+    connection.execute("SELECT pg_advisory_lock(#{Integer(lock_key)})")
+    JobLog.record(:stuck, fiber: Fiber.current, pid: connection.select_value('SELECT pg_backend_pid()'))
+    nil until StuckJob.released
+  end
+end
+
+# Sleeps on its first run, long enough for shutdown to interrupt it. Run again (picked up after the interruption), it
+# returns at once.
+class NapJob < ApplicationJob
+  queue_as :io
+
+  def perform(seconds)
+    if JobLog.of(:nap).any? { |entry| entry[:job_id] == job_id }
+      JobLog.record(:nap_rerun, job_id:)
+      return
+    end
+
+    JobLog.record(:nap, job_id:)
+    sleep(seconds)
   end
 end
 
