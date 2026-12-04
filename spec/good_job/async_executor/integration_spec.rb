@@ -18,6 +18,15 @@ RSpec.describe 'GoodJob with fiber queue groups' do
     connection&.close
   end
 
+  # One of the capsule's private components. Fails with a clear message when GoodJob has renamed it.
+  def capsule_internal(capsule, ivar)
+    component = capsule.instance_variable_get(ivar)
+    return component unless component.nil?
+
+    raise "GoodJob::Capsule no longer has #{ivar} (GoodJob #{GoodJob::VERSION} renamed its internals?); " \
+          'update this spec to the new names.'
+  end
+
   # Pays one-time costs before a timed run, so it times running jobs concurrently: I18n loads its translations on
   # first use, and each new Postgres connection spends a few milliseconds of CPU on SCRAM authentication, which
   # serialises on a reactor thread.
@@ -264,13 +273,13 @@ RSpec.describe 'GoodJob with fiber queue groups' do
     # its schedulers left idle but running, before the fork.
     it 'runs a job enqueued there on a fiber pool without any restart' do
       capsule = start_capsule(queues: 'default:2;io:5f', lock_strategy: :skiplocked)
-      %i[@poller @notifier].each { |component| capsule.instance_variable_get(component).shutdown(timeout: 5) }
-      schedulers = capsule.instance_variable_get(:@multi_scheduler).schedulers
+      %i[@poller @notifier].each { |component| capsule_internal(capsule, component).shutdown(timeout: 5) }
+      schedulers = capsule_internal(capsule, :@multi_scheduler).schedulers
       wait_until { schedulers.all? { |scheduler| scheduler.stats[:active_threads].zero? } }
       reader, writer = IO.pipe
       pid = fork do
         reader.close
-        io_scheduler = capsule.instance_variable_get(:@multi_scheduler).schedulers.find(&:fiber_pool?)
+        io_scheduler = capsule_internal(capsule, :@multi_scheduler).schedulers.find(&:fiber_pool?)
         GoodJob::Adapter.new(execution_mode: :async_all, _capsule: capsule).enqueue(SleepJob.new(0))
         wait_until(timeout: 10) { JobLog.of(:sleep).any? }
         result = { thread: JobLog.of(:sleep).first[:thread] }
