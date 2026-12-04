@@ -259,7 +259,7 @@ RSpec.describe GoodJob::AsyncExecutor::Executor do
       let(:shape_string) { '1x1f' }
       let(:kill_timeout) { nil }
 
-      before { stub_const("#{described_class}::DEFAULT_KILL_GRACE", 0.3) }
+      before(:each) { stub_const("#{described_class}::DEFAULT_KILL_GRACE", 0.3) }
 
       it 'kills the reactor after DEFAULT_KILL_GRACE', :aggregate_failures do
         stuck = post_stuck_task

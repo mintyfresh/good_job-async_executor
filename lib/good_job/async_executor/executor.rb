@@ -67,9 +67,7 @@ module GoodJob
         @shutting_down = false
         @on_error = on_error || -> (error) { report_error(error) }
         @reload_gate = reload_gate
-        @reactors = Array.new(shape.reactors) { |index| build_reactor(index) }
-        @watch_stop = Concurrent::Event.new
-        @watchdog = (Thread.new { watch } if reload_gate)
+        start_reactors
       end
 
       # Queues the task on the live reactor with the most free slots. Never blocks, so tasks may post from their own
@@ -83,6 +81,7 @@ module GoodJob
         @mutex.synchronize do
           return false if @shutting_down
 
+          start_reactors if @pid != ::Process.pid
           reactor = @reactors.select(&:alive?).max_by(&:free_slots)
           return false if reactor.nil? || reactor.full?
 
@@ -183,6 +182,18 @@ module GoodJob
       end
 
     private
+
+      # Builds every reactor, and the watchdog with a reload gate, for this process. In a forked child (see
+      # `Reactor#forked?`) the parent's reactors count as exited, and the first post starts fresh ones, as
+      # concurrent-ruby's thread pool starts fresh workers after a fork.
+      #
+      #: () -> void
+      def start_reactors
+        @pid = ::Process.pid
+        @reactors = Array.new(shape.reactors) { |index| build_reactor(index) }
+        @watch_stop = Concurrent::Event.new
+        @watchdog = (Thread.new { watch } if @reload_gate)
+      end
 
       # `kill_timeout`, or `DEFAULT_KILL_GRACE` when it is nil or negative.
       #

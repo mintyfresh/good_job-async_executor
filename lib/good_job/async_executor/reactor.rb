@@ -58,6 +58,8 @@ module GoodJob
         @abandoning = Concurrent::AtomicBoolean.new
         # Set once the reactor counts as exited: when `run` ends, or, for an abandoned reactor, once its hook is done.
         @exited = Concurrent::Event.new
+        # The process the thread runs in. A forked child has none of its threads, so there the reactor counts as exited.
+        @pid = ::Process.pid
         @thread = Thread.new { run(name) }
       end
 
@@ -129,6 +131,8 @@ module GoodJob
       #
       #: () -> Array[Fiber]
       def running_fibers
+        return [] if forked?
+
         @running_lock.synchronize { @running.dup }
       end
 
@@ -156,15 +160,23 @@ module GoodJob
 
       #: () -> bool
       def alive?
-        !@exited.set?
+        !@exited.set? && !forked?
+      end
+
+      # Whether this is a forked child of the process the reactor ran in, where its thread does not exist.
+      #
+      #: () -> bool
+      def forked?
+        @pid != ::Process.pid
       end
 
       # Waits for the reactor to exit, for at most `timeout` seconds (forever when nil). Nil if it is still running. An
-      # abandoned reactor exits once its fibers are handed over, even if its thread never dies.
+      # abandoned reactor exits once its fibers are handed over, even if its thread never dies. In a forked child it has
+      # exited already.
       #
       #: (Float | Integer | nil) -> Thread?
       def join(timeout)
-        @thread if @exited.wait(timeout)
+        @thread if forked? || @exited.wait(timeout)
       end
 
     private

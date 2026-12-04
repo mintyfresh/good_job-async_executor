@@ -147,6 +147,34 @@ RSpec.describe GoodJob::AsyncExecutor::ReloadGate do
     end
   end
 
+  describe 'in a forked child' do
+    it 'counts no reactor as draining, whatever the parent had draining', :aggregate_failures do
+      inside = Concurrent::Event.new
+      leave = Concurrent::Event.new
+      drainer = Thread.new { described_class.draining { inside.set && leave.wait(5) } }
+      spawned << drainer
+      inside.wait(1)
+
+      reader, writer = IO.pipe
+      pid = fork do
+        reader.close
+        writer.write(described_class.draining?.inspect)
+        writer.close
+        exit!(0)
+      end
+      writer.close
+      child_draining = reader.read
+      Process.wait(pid)
+
+      expect(described_class.draining?).to be(true)
+      expect(child_draining).to eq('false')
+    ensure
+      leave&.set
+      drainer&.join(1)
+      reader&.close
+    end
+  end
+
   describe 'draining' do
     it 'starts no queued task while a reload is pending, then reloads holding no share and resumes',
        :aggregate_failures do
@@ -273,7 +301,7 @@ RSpec.describe GoodJob::AsyncExecutor::ReloadGate do
       let(:shape_string) { '1x2f' }
       let(:kill_timeout) { -1 }
 
-      before { stub_const('GoodJob::AsyncExecutor::Executor::DEFAULT_KILL_GRACE', 0.3) }
+      before(:each) { stub_const('GoodJob::AsyncExecutor::Executor::DEFAULT_KILL_GRACE', 0.3) }
 
       it 'still replaces its reactor, after twice DEFAULT_KILL_GRACE', :aggregate_failures do
         spinner = post_spinner

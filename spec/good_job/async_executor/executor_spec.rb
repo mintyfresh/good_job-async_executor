@@ -407,4 +407,67 @@ RSpec.describe GoodJob::AsyncExecutor::Executor do
       expect(executor.stats_extras).to eq(reactors: 2, fibers_per_reactor: 3)
     end
   end
+
+  # A forking server (Puma's preload_app!) forks after GoodJob started. Only the forking thread survives in the child,
+  # so the executor treats its reactors there as exited, and builds fresh ones on the next post, as concurrent-ruby's
+  # thread pool does.
+  describe 'in a forked child' do
+    # Runs the block in a forked child and returns what it returned, or raises if the child hangs.
+    def in_child(timeout: 10)
+      reader, writer = IO.pipe
+      pid = fork do
+        reader.close
+        writer.write(Marshal.dump(yield))
+      rescue Exception => error # rubocop:disable Lint/RescueException
+        writer.write(Marshal.dump("#{error.class}: #{error.message}"))
+      ensure
+        writer.close
+        exit!(0)
+      end
+      writer.close
+      raise 'child hung' unless reader.wait_readable(timeout)
+
+      Marshal.load(reader.read) # rubocop:disable Security/MarshalLoad
+    ensure
+      if pid
+        Process.kill('KILL', pid) unless Process.wait(pid, Process::WNOHANG)
+        Process.wait(pid) rescue nil # rubocop:disable Style/RescueModifier
+      end
+      reader&.close
+    end
+
+    it 'reports its reactors exited, terminates at once, and runs tasks again on the next post', :aggregate_failures do
+      started = Thread::Queue.new
+      post_blocker(started)
+      wait_until { started.size == 1 }
+
+      states = in_child do
+        before = { running: executor.running?, shutdown: executor.shutdown?, ready: executor.ready_worker_count }
+        ran = Concurrent::Event.new
+        posted = executor.post { ran.set }
+        after = { posted:, ran: ran.wait(2), running: executor.running?, ready: executor.ready_worker_count }
+        executor.shutdown
+        { before:, after:, terminated: executor.wait_for_termination(2) }
+      end
+
+      expect(states).to eq(before: { running: false, shutdown: true, ready: 0 },
+                           after: { posted: true, ran: true, running: true, ready: 6 },
+                           terminated: true)
+    end
+
+    it 'shuts down and kills at once without rebuilding anything', :aggregate_failures do
+      started = Thread::Queue.new
+      post_blocker(started)
+      wait_until { started.size == 1 }
+
+      states = in_child do
+        executor.shutdown
+        terminated = executor.wait_for_termination(2)
+        executor.kill
+        { terminated:, posted: executor.post { nil }, shutdown: executor.shutdown?, threads: Thread.list.size }
+      end
+
+      expect(states).to eq(terminated: true, posted: false, shutdown: true, threads: 1)
+    end
+  end
 end

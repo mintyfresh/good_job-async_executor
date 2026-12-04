@@ -229,7 +229,8 @@ RSpec.describe 'GoodJob with fiber queue groups' do
       good_job_configuration(shutdown_timeout: 30)
       capsule = GoodJob::Capsule.new(
         configuration: GoodJob::Configuration.new({ execution_mode: :async, enable_cron: false, poll_interval: 1,
-                                                    queues: 'io:5f', shutdown_timeout: 0.3, lock_strategy: :skiplocked, })
+                                                    queues: 'io:5f', shutdown_timeout: 0.3,
+                                                    lock_strategy: :skiplocked, })
       )
       capsule.start
       StuckJob.perform_later(4243)
@@ -239,6 +240,44 @@ RSpec.describe 'GoodJob with fiber queue groups' do
       capsule.shutdown(timeout: 0)
 
       expect(now - started).to be < 2
+    end
+  end
+
+  # A forking server (Puma's preload_app! in cluster mode) forks after GoodJob started. GoodJob's own notifier does not
+  # survive a fork (apps shut GoodJob down before forking), but a fiber scheduler must not be what hangs a restart.
+  describe 'in a forked child' do
+    it 'restarts a fiber scheduler without hanging, which then takes work' do
+      configuration = good_job_configuration(queues: 'io:5f', lock_strategy: :skiplocked)
+      scheduler = GoodJob::MultiScheduler.from_configuration(configuration,
+                                                             capsule: GoodJob::Capsule.new(configuration:))
+        .schedulers.first
+      reader, writer = IO.pipe
+      pid = fork do
+        reader.close
+        started = now
+        scheduler.restart
+        result = { restarted_after: now - started, running: scheduler.running?,
+                   ready: scheduler.stats[:available_threads], }
+        scheduler.shutdown(timeout: -1)
+        writer.write(Marshal.dump(result.merge(shutdown: scheduler.shutdown?)))
+      rescue Exception => error # rubocop:disable Lint/RescueException
+        writer.write(Marshal.dump(error: "#{error.class}: #{error.message}"))
+      ensure
+        writer.close
+        exit!(0)
+      end
+      writer.close
+      raise 'child hung' unless reader.wait_readable(20)
+
+      result = Marshal.load(reader.read) # rubocop:disable Security/MarshalLoad
+      expect(result).to match(restarted_after: be < 2, running: true, ready: be_positive, shutdown: true)
+    ensure
+      if pid
+        Process.kill('KILL', pid) unless Process.wait(pid, Process::WNOHANG)
+        Process.wait(pid) rescue nil # rubocop:disable Style/RescueModifier
+      end
+      reader&.close
+      scheduler&.shutdown(timeout: 5)
     end
   end
 

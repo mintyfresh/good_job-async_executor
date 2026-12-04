@@ -23,8 +23,11 @@ module GoodJob
       # there, or calls `complete!` on it when resetting a lost one.
       ACTIVE_RELOADER = Object.new.tap { |marker| marker.define_singleton_method(:complete!) { nil } }.freeze
 
-      # Reactors, across every fiber pool in the process, draining or reloading right now.
+      # Reactors, across every fiber pool in the process, draining or reloading right now, and the process counted. A
+      # forked child has none of its parent's reactor threads, so it starts counting again from zero.
       @draining = Concurrent::AtomicFixnum.new(0)
+      @draining_pid = ::Process.pid
+      @fork_lock = Thread::Mutex.new
 
       class << self
         # Whether the app reloads code, and so fiber pools take the reload lock.
@@ -100,10 +103,13 @@ module GoodJob
         #
         #: [T] () { () -> T } -> T
         def draining
-          @draining.increment
-          yield
-        ensure
-          @draining.decrement
+          counter = draining_counter
+          counter.increment
+          begin
+            yield
+          ensure
+            counter.decrement
+          end
         end
 
         # Whether any reactor in the process is draining for a reload, or reloading. A reactor reloading waits for
@@ -111,7 +117,22 @@ module GoodJob
         #
         #: () -> bool
         def draining?
-          @draining.value.positive?
+          draining_counter.value.positive?
+        end
+
+        # The count of draining reactors in this process.
+        #
+        #: () -> Concurrent::AtomicFixnum
+        def draining_counter
+          return @draining if @draining_pid == ::Process.pid
+
+          @fork_lock.synchronize do
+            unless @draining_pid == ::Process.pid
+              @draining = Concurrent::AtomicFixnum.new(0)
+              @draining_pid = ::Process.pid
+            end
+            @draining
+          end
         end
 
         # Instruments a reactor's drain.
