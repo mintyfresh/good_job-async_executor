@@ -135,21 +135,36 @@ config.good_job.lock_strategy = :skiplocked
 
 ## Shutdown and kill
 
-On shutdown a fiber pool stops accepting jobs and lets running ones finish. If GoodJob's `shutdown_timeout` expires, it
-sends `Async::Stop` (so jobs run their `ensure` blocks) and waits up to `shutdown_timeout` more. Reactors still running
-after that are killed, and the database connections of their fibers are closed, so a killed job's advisory locks are
-released and its transactions roll back. Postgres sees the session end either way.
+On shutdown a fiber pool stops accepting jobs and lets running ones finish. A shutdown that gives up on them has two
+phases, each with its own timeout:
 
-The kill never hangs. Its grace is the `shutdown_timeout` of the capsule the pool belongs to; when that is negative
-(GoodJob's default of -1, "wait forever") or unset, the grace is 5 seconds instead
-(`GoodJob::AsyncExecutor::Executor::DEFAULT_KILL_GRACE`).
+1. `shutdown_timeout` (GoodJob's own setting): GoodJob waits this long for running jobs to finish, then kills the pool.
+2. `hard_stop_timeout` (this gem's): the kill sends `Async::Stop` to the jobs still running (so they run their
+   `ensure` blocks) and waits up to this long. Reactors still running after that are killed, and the database
+   connections of their fibers are closed, so a killed job's advisory locks are released and its transactions roll
+   back. Postgres sees the session end either way.
 
-- GoodJob itself waits `shutdown_timeout` before it kills, so a stuck job can hold up shutdown for about twice
-  `shutdown_timeout`, plus up to 0.5 seconds for each stuck reactor (they are killed one after another, each given
-  that long to die). Size your orchestrator's termination grace period accordingly.
+This is Resque's pair of timeouts: `shutdown_timeout` is `RESQUE_PRE_SHUTDOWN_TIMEOUT`, `hard_stop_timeout` is
+`RESQUE_TERM_TIMEOUT`.
+
+`hard_stop_timeout` defaults to 5 seconds. Set it in an initializer, or with `GOOD_JOB_ASYNC_EXECUTOR_HARD_STOP_TIMEOUT`
+(read when it is not set in code); it is read at each kill, and must be a number of seconds, 0 or more:
+
+```ruby
+GoodJob::AsyncExecutor.hard_stop_timeout = 10
+```
+
+The kill never hangs. When the capsule's `shutdown_timeout` is shorter than `hard_stop_timeout` (and not negative), the
+second phase waits only `shutdown_timeout`. When it is negative (GoodJob's default of -1, "wait forever") or unset, the
+second phase waits `hard_stop_timeout`.
+
+- A stuck job can hold up shutdown for about `shutdown_timeout` + `hard_stop_timeout`, plus up to 0.5 seconds for each
+  stuck reactor (they are killed one after another, each given that long to die). Keep `shutdown_timeout` +
+  `hard_stop_timeout` below your platform's termination grace period (eg. Kubernetes' `terminationGracePeriodSeconds`,
+  30 seconds by default).
 - With the default `shutdown_timeout` of -1, `GoodJob.shutdown` waits for jobs forever and never kills, as on threads.
   Only a caller that passes a timeout (`GoodJob.shutdown(timeout: 0)`, `GoodJob.restart(timeout: 0)`) makes GoodJob
-  kill, and then a stuck job gets the 5 second grace before its reactor is killed.
+  kill, and then a stuck job gets `hard_stop_timeout` before its reactor is killed.
 - After a hard kill under `:skiplocked` or `:hybrid`, the killed jobs come back only after the process has exited and
   about five minutes have passed. That is GoodJob's behaviour, and it is the same on threads.
 - `GoodJob.restart(timeout: positive)` raises `ArgumentError` in every supported GoodJob version, with or without this
@@ -163,8 +178,8 @@ from inside one fiber while others on its reactor thread are mid-job. Fiber pool
 instead: a reactor holds it while it has jobs running, and only the reactor reloads.
 
 When code changes, each reactor stops starting jobs, drains the ones in flight, and then the reload runs and the
-reactor resumes on the new code. The drain is bounded by the kill grace (`shutdown_timeout`, or 5 seconds when it is
-negative): after that long, jobs still running get `Async::Stop`, and after another grace the reactor is replaced (as
+reactor resumes on the new code. The drain is bounded by `shutdown_timeout` (or `hard_stop_timeout` when that is
+negative): after that long, jobs still running get `Async::Stop`, and after as long again the reactor is replaced (as
 on kill).
 Interrupted jobs are retried on the reloaded code: under `:skiplocked` and `:hybrid` a replaced reactor's jobs keep
 their row claim (GoodJob releases it in an `ensure` that a killed fiber cannot finish), so the pool releases those

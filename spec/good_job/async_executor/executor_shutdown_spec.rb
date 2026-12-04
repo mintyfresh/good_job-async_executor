@@ -5,13 +5,13 @@ require 'good_job/async_executor/executor'
 
 RSpec.describe GoodJob::AsyncExecutor::Executor do
   subject(:executor) do
-    described_class.new(shape:, name: 'shutdown-pool', kill_timeout: -> { kill_timeout },
+    described_class.new(shape:, name: 'shutdown-pool', shutdown_timeout: -> { shutdown_timeout },
                         on_abandon: -> (fibers) { abandoned << [Thread.current, fibers] })
   end
 
   let(:shape) { GoodJob::AsyncExecutor::QueueShape.parse(shape_string, default_threads: 1) }
   let(:shape_string) { '2x3f' }
-  let(:kill_timeout) { 1 }
+  let(:shutdown_timeout) { 1 }
   let(:abandoned) { Thread::Queue.new }
 
   # Lets tasks stuck in a CPU loop return, so `after` can stop every reactor.
@@ -19,6 +19,14 @@ RSpec.describe GoodJob::AsyncExecutor::Executor do
 
   # Threads a spec started that must not outlive it.
   let(:spawned) { [] }
+
+  # Puts the process-wide hard stop timeout back, as an example may change it.
+  around :each do |example|
+    saved = GoodJob::AsyncExecutor.instance_variable_get(:@hard_stop_timeout)
+    example.run
+  ensure
+    GoodJob::AsyncExecutor.hard_stop_timeout = saved
+  end
 
   after :each do
     release.make_true
@@ -145,9 +153,9 @@ RSpec.describe GoodJob::AsyncExecutor::Executor do
 
     context 'with a task stuck in a CPU loop' do
       let(:shape_string) { '2x2f' }
-      let(:kill_timeout) { 0.3 }
+      let(:shutdown_timeout) { 0.3 }
 
-      it 'kills its reactor after kill_timeout and hands its fiber to on_abandon', :aggregate_failures do
+      it 'kills its reactor after shutdown_timeout and hands its fiber to on_abandon', :aggregate_failures do
         stuck = post_stuck_task
         cooperative = Thread::Queue.new
         executor.post do
@@ -175,7 +183,7 @@ RSpec.describe GoodJob::AsyncExecutor::Executor do
 
     context 'with a stuck task and a hook that inspects the moment it runs' do
       subject(:executor) do
-        described_class.new(shape:, name: 'shutdown-pool', kill_timeout: -> { 0.1 }, on_abandon: lambda { |fibers|
+        described_class.new(shape:, name: 'shutdown-pool', shutdown_timeout: -> { 0.1 }, on_abandon: lambda { |fibers|
           seen << { thread: reactor_thread(0), unwound: unwound.size, shutdown: executor.shutdown?, fibers: }
         })
       end
@@ -197,7 +205,7 @@ RSpec.describe GoodJob::AsyncExecutor::Executor do
 
     context 'when killed from two threads at once' do
       subject(:executor) do
-        described_class.new(shape:, name: 'shutdown-pool', kill_timeout: -> { 0.1 }, on_abandon: lambda { |_fibers|
+        described_class.new(shape:, name: 'shutdown-pool', shutdown_timeout: -> { 0.1 }, on_abandon: lambda { |_fibers|
           calls.increment
           sleep 0.3
         })
@@ -220,7 +228,7 @@ RSpec.describe GoodJob::AsyncExecutor::Executor do
 
     context 'with an on_abandon hook that raises' do
       subject(:executor) do
-        described_class.new(shape:, name: 'shutdown-pool', kill_timeout: -> { 0.1 },
+        described_class.new(shape:, name: 'shutdown-pool', shutdown_timeout: -> { 0.1 },
                             on_abandon: -> (_fibers) { raise 'hook boom' }, on_error: -> (error) { errors << error })
       end
 
@@ -237,47 +245,77 @@ RSpec.describe GoodJob::AsyncExecutor::Executor do
       end
     end
 
-    # GoodJob's default shutdown_timeout is -1 ("wait forever"), but kill never hangs.
-    context 'with kill_timeout -1 and a stuck task' do
+    # After GoodJob's own wait, kill gives stopped tasks the hard stop timeout to unwind, or shutdown_timeout when that
+    # is shorter, before killing their reactors.
+    context 'with a stuck task and a hard_stop_timeout shorter than shutdown_timeout' do
       let(:shape_string) { '1x1f' }
-      let(:kill_timeout) { -1 }
+      let(:shutdown_timeout) { 3 }
 
-      it 'kills the reactor after DEFAULT_KILL_GRACE instead of waiting forever', :aggregate_failures do
+      before(:each) { GoodJob::AsyncExecutor.hard_stop_timeout = 0.3 }
+
+      it 'kills the reactor after hard_stop_timeout', :aggregate_failures do
         stuck = post_stuck_task
 
         started_at = now
         executor.kill
-        elapsed = now - started_at
 
-        expect(elapsed).to be_between(described_class::DEFAULT_KILL_GRACE, described_class::DEFAULT_KILL_GRACE + 1)
+        expect(now - started_at).to be_between(0.3, 0.8)
         expect(abandoned.pop(timeout: 0)).to eq([Thread.current, [stuck]])
         expect(executor.wait_for_termination(0)).to be(true)
       end
     end
 
-    context 'with kill_timeout nil and a stuck task' do
+    context 'with a stuck task and a shutdown_timeout shorter than hard_stop_timeout' do
       let(:shape_string) { '1x1f' }
-      let(:kill_timeout) { nil }
+      let(:shutdown_timeout) { 0.3 }
 
-      before(:each) { stub_const("#{described_class}::DEFAULT_KILL_GRACE", 0.3) }
+      before(:each) { GoodJob::AsyncExecutor.hard_stop_timeout = 3 }
 
-      it 'kills the reactor after DEFAULT_KILL_GRACE', :aggregate_failures do
-        stuck = post_stuck_task
+      it 'kills the reactor after shutdown_timeout', :aggregate_failures do
+        post_stuck_task
 
         started_at = now
         executor.kill
 
-        expect(now - started_at).to be_between(0.3, 1)
-        expect(abandoned.pop(timeout: 0)).to eq([Thread.current, [stuck]])
+        expect(now - started_at).to be_between(0.3, 0.8)
+        expect(abandoned.size).to eq(1)
       end
     end
 
-    it 'reads kill_timeout at kill time', :aggregate_failures do
+    # GoodJob's default shutdown_timeout is -1 ("wait forever"), but kill never hangs.
+    [-1, nil].each do |timeout|
+      context "with shutdown_timeout #{timeout.inspect} and a stuck task" do
+        let(:shape_string) { '1x1f' }
+        let(:shutdown_timeout) { timeout }
+
+        before(:each) { GoodJob::AsyncExecutor.hard_stop_timeout = 0.3 }
+
+        it 'kills the reactor after hard_stop_timeout instead of waiting forever', :aggregate_failures do
+          stuck = post_stuck_task
+
+          started_at = now
+          executor.kill
+
+          expect(now - started_at).to be_between(0.3, 0.8)
+          expect(abandoned.pop(timeout: 0)).to eq([Thread.current, [stuck]])
+          expect(executor.wait_for_termination(0)).to be(true)
+        end
+      end
+    end
+
+    it 'reads shutdown_timeout and hard_stop_timeout at kill time', :aggregate_failures do
       reads = Concurrent::AtomicFixnum.new
-      lazy = described_class.new(shape:, name: 'lazy-pool', kill_timeout: -> { reads.increment && 1 })
+      lazy = described_class.new(shape:, name: 'lazy-pool', shutdown_timeout: -> { reads.increment && -1 })
+      started = Concurrent::Event.new
+      flag = release
+      lazy.post { started.set && loop { break if flag.true? } }
+      started.wait(1)
+      GoodJob::AsyncExecutor.hard_stop_timeout = 0.2
 
       expect(reads.value).to eq(0)
+      started_at = now
       lazy.kill
+      expect(now - started_at).to be_between(0.2, 0.7)
       expect(reads.value).to eq(1)
       expect(lazy.wait_for_termination(1)).to be(true)
     end

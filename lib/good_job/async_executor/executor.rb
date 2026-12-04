@@ -2,6 +2,7 @@
 # frozen_string_literal: true
 
 require 'good_job/async_executor/errors'
+require 'good_job/async_executor/hard_stop'
 require 'good_job/async_executor/queue_shape'
 require 'good_job/async_executor/reactor'
 
@@ -29,10 +30,6 @@ module GoodJob
       # Without an evented file watcher each check scans the app's files, and reactors already check before each task.
       PENDING_CHECK_INTERVAL = 0.5
 
-      # The grace `kill` and a stuck reload drain use when `kill_timeout` is nil or negative (GoodJob's default
-      # `shutdown_timeout` of -1 means "wait forever"), so a task that never yields can never hang either.
-      DEFAULT_KILL_GRACE = 5
-
       #: QueueShape
       attr_reader :shape
 
@@ -42,32 +39,33 @@ module GoodJob
       # `on_error` receives any error that escapes a task or `on_abandon`. By default it goes to
       # `GoodJob.on_thread_error`, as an error escaping a thread pool task does.
       #
-      # `kill_timeout` returns, when `kill` is called, how many seconds tasks get to stop before their reactors are
-      # killed; nil or negative means `DEFAULT_KILL_GRACE`. `on_abandon` receives the fibers still running on each
-      # reactor about to be killed, so whatever they hold can be released.
+      # `shutdown_timeout` returns GoodJob's `shutdown_timeout` for the pool, read when needed. Tasks `kill` stops get
+      # `AsyncExecutor.hard_stop_timeout` to unwind before their reactors are killed, or `shutdown_timeout` when that
+      # is shorter and not negative. `on_abandon` receives the fibers still running on each reactor about to be killed,
+      # so whatever they hold can be released.
       #
       # `reload_gate` (`ReloadGate`, in development) makes reactors hold the reload lock and drain for reloads. A drain
-      # that outlasts `kill_timeout` stops its tasks as `kill` does: `Async::Stop` once `kill_timeout` has passed, then,
-      # if a task still has not stopped after `kill_timeout` more, the reactor is killed, its fibers go to `on_abandon`,
-      # and a fresh reactor takes its place and its queued tasks. `on_replace` receives the fibers of a reactor about to
-      # be replaced, before it is killed, and returns a callable run once it has been abandoned (eg. to release what
-      # its jobs claimed, read while they still run).
+      # gets `shutdown_timeout` (`hard_stop_timeout` when that is nil or negative), then its tasks are stopped as `kill`
+      # does: `Async::Stop`, and if a task still has not stopped after as long again, the reactor is killed, its fibers
+      # go to `on_abandon`, and a fresh reactor takes its place and its queued tasks. `on_replace` receives the fibers
+      # of a reactor about to be replaced, before it is killed, and returns a callable run once it has been abandoned
+      # (eg. to release what its jobs claimed, read while they still run).
       #
       # @rbs shape: QueueShape
       # @rbs name: String
       # @rbs on_error: (^(Exception) -> void)?
-      # @rbs kill_timeout: ^() -> (Float | Integer)?
+      # @rbs shutdown_timeout: ^() -> (Float | Integer)?
       # @rbs on_abandon: ^(Array[Fiber]) -> void
       # @rbs on_replace: ^(Array[Fiber]) -> (^() -> void)?
       # @rbs reload_gate: untyped
       # @rbs return: void
-      def initialize(shape:, name:, on_error: nil, kill_timeout: -> {}, # rubocop:disable Metrics/ParameterLists
+      def initialize(shape:, name:, on_error: nil, shutdown_timeout: -> {}, # rubocop:disable Metrics/ParameterLists
                      on_abandon: -> (_fibers) {}, on_replace: -> (_fibers) {}, reload_gate: nil)
         raise ArgumentError, "#{self.class} needs a fiber queue shape" unless shape.fibers?
 
         @shape = shape
         @name = name
-        @kill_timeout = kill_timeout
+        @shutdown_timeout = shutdown_timeout
         @on_abandon = on_abandon
         @on_replace = on_replace
         @mutex = Thread::Mutex.new
@@ -154,9 +152,9 @@ module GoodJob
       # Refuses new tasks, drops queued ones and stops running ones, as killing a thread pool does, but never hangs on a
       # task that does not yield.
       #
-      # Each running task gets `Async::Stop` at its next yield, and has until `kill_timeout` to unwind. A reactor still
-      # running after that has a task that never yields, so its thread is killed, which runs its fibers' `ensure`
-      # blocks out of order and possibly cut short. Once the thread is dead (or after `ABANDON_GRACE`), `on_abandon`
+      # Each running task gets `Async::Stop` at its next yield, and has `kill_grace` to unwind. A reactor still running
+      # after that has a task that never yields, so its thread is killed, which runs its fibers' `ensure` blocks out
+      # of order and possibly cut short. Once the thread is dead (or after `ABANDON_GRACE`), `on_abandon`
       # gets the fibers that were running, from this thread, to release whatever they still hold.
       #
       #: () -> void
@@ -245,12 +243,23 @@ module GoodJob
         end
       end
 
-      # `kill_timeout`, or `DEFAULT_KILL_GRACE` when it is nil or negative.
+      # How long stopped tasks get before their reactors are killed: `hard_stop_timeout`, bounded by a non-negative
+      # `shutdown_timeout`.
       #
       #: () -> (Float | Integer)
       def kill_grace
-        timeout = @kill_timeout.call
-        timeout.nil? || timeout.negative? ? DEFAULT_KILL_GRACE : timeout
+        hard_stop = AsyncExecutor.hard_stop_timeout
+        timeout = @shutdown_timeout.call
+        timeout.nil? || timeout.negative? ? hard_stop : [timeout, hard_stop].min
+      end
+
+      # How long a drain for a reload gets before its tasks are stopped, and then before its reactor is replaced:
+      # `shutdown_timeout`, or `hard_stop_timeout` when that is nil or negative.
+      #
+      #: () -> (Float | Integer)
+      def drain_grace
+        timeout = @shutdown_timeout.call
+        timeout.nil? || timeout.negative? ? AsyncExecutor.hard_stop_timeout : timeout
       end
 
       #: (Integer) -> Reactor
@@ -279,8 +288,8 @@ module GoodJob
 
       # A reactor checks for a reload before starting each task, but not while it waits for a free slot, nor while a
       # task that never yields holds its thread; so a busy reactor with a task waiting is checked here too, as is any
-      # busy reactor while another one drains (that one's reload waits for it). A drain gets `kill_timeout` to finish,
-      # then its tasks are stopped, and once `kill_timeout` more has passed the reactor is replaced.
+      # busy reactor while another one drains (that one's reload waits for it). A drain gets `drain_grace` to finish,
+      # then its tasks are stopped, and once as long again has passed the reactor is replaced.
       #
       #: (Reactor, Integer) -> void
       def watch_drain(reactor, index)
@@ -289,7 +298,7 @@ module GoodJob
         since = reactor.draining_since
         return begin_drain_if_pending(reactor, index) if since.nil?
 
-        timeout = kill_grace
+        timeout = drain_grace
         # Read in this order, so a task started after the drain ended is never taken for one of the drain's.
         return unless reactor.busy? && reactor.draining_since == since
 

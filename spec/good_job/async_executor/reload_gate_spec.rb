@@ -11,13 +11,14 @@ require 'good_job/async_executor/reload_gate'
 # cover the same with Rails' own reloader.
 RSpec.describe GoodJob::AsyncExecutor::ReloadGate do
   subject(:executor) do
-    GoodJob::AsyncExecutor::Executor.new(shape:, name: 'gate-pool', reload_gate:, kill_timeout: -> { kill_timeout },
+    GoodJob::AsyncExecutor::Executor.new(shape:, name: 'gate-pool', reload_gate:,
+                                         shutdown_timeout: -> { shutdown_timeout },
                                          on_abandon: -> (fibers) { abandoned << fibers })
   end
 
   let(:shape) { GoodJob::AsyncExecutor::QueueShape.parse(shape_string, default_threads: 1) }
   let(:shape_string) { '1x3f' }
-  let(:kill_timeout) { 0.3 }
+  let(:shutdown_timeout) { 0.3 }
   let(:reload_gate) { described_class }
   let(:interlock) { ActiveSupport::Dependencies::Interlock.new }
   let(:pending) { Concurrent::AtomicBoolean.new }
@@ -26,6 +27,14 @@ RSpec.describe GoodJob::AsyncExecutor::ReloadGate do
   let(:abandoned) { Thread::Queue.new }
   let(:release) { Concurrent::AtomicBoolean.new }
   let(:spawned) { [] }
+
+  # Puts the process-wide hard stop timeout back, as an example may change it.
+  around :each do |example|
+    saved = GoodJob::AsyncExecutor.instance_variable_get(:@hard_stop_timeout)
+    example.run
+  ensure
+    GoodJob::AsyncExecutor.hard_stop_timeout = saved
+  end
 
   before :each do
     allow(described_class).to receive_messages(interlock:)
@@ -241,7 +250,7 @@ RSpec.describe GoodJob::AsyncExecutor::ReloadGate do
       ActiveSupport::Notifications.unsubscribe(subscriber)
     end
 
-    context 'when in-flight tasks yield but outlast kill_timeout' do
+    context 'when in-flight tasks yield but outlast shutdown_timeout' do
       it 'stops them with Async::Stop on the same reactor, then reloads and resumes', :aggregate_failures do
         stopped = Thread::Queue.new
         executor.post do
@@ -301,7 +310,7 @@ RSpec.describe GoodJob::AsyncExecutor::ReloadGate do
     context 'when an in-flight task never yields' do
       let(:shape_string) { '1x2f' }
 
-      it 'replaces its reactor after twice kill_timeout, abandoning its fibers, and the pool keeps running',
+      it 'replaces its reactor after twice shutdown_timeout, abandoning its fibers, and the pool keeps running',
          :aggregate_failures do
         spinner = post_spinner
         old_thread = reactor_thread
@@ -331,7 +340,7 @@ RSpec.describe GoodJob::AsyncExecutor::ReloadGate do
     context 'when an in-flight task never yields, with an on_replace hook' do
       subject(:executor) do
         GoodJob::AsyncExecutor::Executor.new(
-          shape:, name: 'gate-pool', reload_gate:, kill_timeout: -> { kill_timeout },
+          shape:, name: 'gate-pool', reload_gate:, shutdown_timeout: -> { shutdown_timeout },
           on_abandon: -> (fibers) { abandoned << fibers },
           on_replace: lambda { |fibers|
             seen << [:replace, fibers, reactor_thread&.alive?]
@@ -355,13 +364,13 @@ RSpec.describe GoodJob::AsyncExecutor::ReloadGate do
       end
     end
 
-    context 'when an in-flight task never yields and kill_timeout is negative' do
+    context 'when an in-flight task never yields and shutdown_timeout is negative' do
       let(:shape_string) { '1x2f' }
-      let(:kill_timeout) { -1 }
+      let(:shutdown_timeout) { -1 }
 
-      before(:each) { stub_const('GoodJob::AsyncExecutor::Executor::DEFAULT_KILL_GRACE', 0.3) }
+      before(:each) { GoodJob::AsyncExecutor.hard_stop_timeout = 0.3 }
 
-      it 'still replaces its reactor, after twice DEFAULT_KILL_GRACE', :aggregate_failures do
+      it 'still replaces its reactor, after twice hard_stop_timeout', :aggregate_failures do
         spinner = post_spinner
 
         pending.make_true
@@ -378,7 +387,8 @@ RSpec.describe GoodJob::AsyncExecutor::ReloadGate do
 
   describe 'failures around a reload' do
     subject(:executor) do
-      GoodJob::AsyncExecutor::Executor.new(shape:, name: 'gate-pool', reload_gate:, kill_timeout: -> { kill_timeout },
+      GoodJob::AsyncExecutor::Executor.new(shape:, name: 'gate-pool', reload_gate:,
+                                           shutdown_timeout: -> { shutdown_timeout },
                                            on_error: -> (error) { errors << error })
     end
 
@@ -422,7 +432,7 @@ RSpec.describe GoodJob::AsyncExecutor::ReloadGate do
       ActiveSupport::Notifications.unsubscribe(subscriber)
     end
 
-    # Killing it mid-reload could leave the app half unloaded, so kill waits (up to another kill_timeout) for it.
+    # Killing it mid-reload could leave the app half unloaded, so kill waits (up to another kill grace) for it.
     it 'is never stopped or killed by kill while it reloads', :aggregate_failures do
       reloading = Concurrent::Event.new
       finish_reload = Concurrent::Event.new
@@ -445,7 +455,7 @@ RSpec.describe GoodJob::AsyncExecutor::ReloadGate do
 
       killer = Thread.new { executor.kill }
       spawned << killer
-      sleep 0.4 # past kill_timeout (0.3s)
+      sleep 0.4 # past shutdown_timeout (0.3s)
       finish_reload.set
 
       expect(killer.join(2)).to eq(killer)

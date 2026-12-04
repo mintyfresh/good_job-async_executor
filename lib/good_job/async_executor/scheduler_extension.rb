@@ -74,13 +74,13 @@ module GoodJob
         end
       end
 
-      # The kill grace is the capsule's own `shutdown_timeout`. A reactor killed and replaced for a reload has its
-      # jobs' claims released (see `ClaimRelease`).
+      # Kill and drain graces follow the capsule's own `shutdown_timeout` (and `AsyncExecutor.hard_stop_timeout`). A
+      # reactor killed and replaced for a reload has its jobs' claims released (see `ClaimRelease`).
       #
       #: (QueueShape) -> Executor
       def build_fiber_executor(shape)
         Executor.new(shape:, name: @name,
-                     kill_timeout: -> { capsule_configuration.shutdown_timeout },
+                     shutdown_timeout: -> { capsule_configuration.shutdown_timeout },
                      on_abandon: ConnectionCleanup.method(:release),
                      on_replace: -> (fibers) { ClaimRelease.prepare(fibers, scheduler: self) },
                      reload_gate: (ReloadGate if ReloadGate.enabled?))
