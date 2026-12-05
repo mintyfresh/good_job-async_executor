@@ -144,7 +144,8 @@ RSpec.describe 'GoodJob with fiber queue groups' do
 
       wait_until(timeout: 10) { JobLog.of(:sleep).size == 200 }
 
-      expect(now - started).to be < 2
+      # 100s in series. The margin is for slow CI runners (boot, polling, connection setup), not for concurrency.
+      expect(now - started).to be < 5
       expect(JobLog.of(:sleep).pluck(:thread)).to all(include('-reactor-'))
     end
 

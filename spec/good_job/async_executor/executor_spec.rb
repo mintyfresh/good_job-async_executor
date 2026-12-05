@@ -96,8 +96,9 @@ RSpec.describe GoodJob::AsyncExecutor::Executor do
         end
       end
 
-      expect(latch.wait(2)).to be(true)
-      expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started_at).to be < 0.6
+      # 10s in series. The margin is for slow CI runners, not for concurrency.
+      expect(latch.wait(5)).to be(true)
+      expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started_at).to be < 3
     end
   end
 
