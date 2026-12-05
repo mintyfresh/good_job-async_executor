@@ -191,8 +191,10 @@ jobs:
             sleep 1
           done
       # The Falcon app shares the dummy app's database, which the main suite would otherwise set up.
+      # Run from the app's directory: Rails finds its database tasks through the Rakefile in the working directory.
       - name: Load schema
-        run: spec/dummy/bin/rails db:schema:load
+        working-directory: spec/dummy
+        run: bin/rails db:schema:load
       - name: Falcon specs
         run: bin/rspec spec/falcon
       - name: Falcon server log
