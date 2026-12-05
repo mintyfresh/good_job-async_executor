@@ -100,7 +100,7 @@ as 500 and `io:5x100f` as 5. These helpers read the queue string with the same p
 same default for a missing count, and the same `ArgumentError` for an invalid one):
 
 ```ruby
-GoodJob::AsyncExecutor.worker_pools                 # => [#<data WorkerPool queues=["default"], shape=...>, ...]
+GoodJob::AsyncExecutor.worker_pools                 # => [#<data GoodJob::AsyncExecutor::WorkerPool queues=["default"], shape=...>, ...]
 GoodJob::AsyncExecutor.worker_threads_count         # threads in thread pools
 GoodJob::AsyncExecutor.worker_fibers_count          # fibers in fiber pools
 GoodJob::AsyncExecutor.worker_reactor_threads_count # reactor threads running those fibers
@@ -135,12 +135,19 @@ production:
   max_connections: <%= max_connections %>
 ```
 
-- `database.yml` is read while the app boots, before the `good_job` command applies its own flags, so set the queues
-  with `GOOD_JOB_QUEUES` or `config.good_job.queues` rather than `--queues` for this to see them.
+- `database.yml` is read while the app boots, before the `good_job` command applies its own flags. It does not see
+  `--queues`, `--threads` or `--max-threads`, and a segment without a count (including the default `*`) would be
+  counted with the default thread count instead of the flag. Set them with `GOOD_JOB_QUEUES` and `GOOD_JOB_THREADS`,
+  or `config.good_job.queues` and `config.good_job.threads`.
+- `database.yml` is read when ActiveRecord loads, which can happen before `config/initializers/good_job.rb` runs. Put
+  `config.good_job` queue and thread settings in `config/application.rb` or `config/environments/*`, or use the
+  environment variables, so the helpers see them.
 - Pipe-delimited subprocess pools (`'default:5|io:500f'`) are flattened, as GoodJob flattens them to run in one
   process, so the helpers count every pool. A subprocess forked by the supervisor inherits the supervisor's
   `GoodJob.configuration` and its `database.yml`, so this total covers each subprocess (each runs only its own pool).
   For one subprocess's number, pass its configuration: `worker_concurrency(GoodJob.configuration.subprocess_configs[i])`.
+- The number is per process. Postgres's own `max_connections` has to cover it for every process: each subprocess,
+  plus the web servers' pools.
 
 With [active_record-async_connection_pool](#with-active_record-async_connection_pool) (`raw_pool: true`), this number
 sizes the adapter pool (`max_connections`, whose default of 1024 is usually enough already), not the physical
