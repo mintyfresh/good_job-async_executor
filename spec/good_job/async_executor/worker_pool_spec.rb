@@ -131,14 +131,13 @@ RSpec.describe GoodJob::AsyncExecutor::WorkerPool do
   end
 
   describe 'matching the schedulers GoodJob builds' do
-    let(:queues) { '+latency:2;io,downloads:3x4f;mixed;*:3' }
     let(:multi_scheduler) do
       GoodJob::MultiScheduler.from_configuration(configuration, capsule: GoodJob::Capsule.new(configuration:))
     end
     # Each scheduler's queues (without the ordering `+`), size and fiber shape.
     let(:built) do
       multi_scheduler.schedulers.map(&:stats).map do |stats|
-        [stats[:queues].delete_prefix('+'), *stats.values_at(:max_threads, :reactors, :fibers_per_reactor)]
+        [stats[:queues].to_s.delete_prefix('+'), *stats.values_at(:max_threads, :reactors, :fibers_per_reactor)]
       end
     end
 
@@ -146,12 +145,23 @@ RSpec.describe GoodJob::AsyncExecutor::WorkerPool do
       multi_scheduler.shutdown(timeout: 5)
     end
 
-    it 'reports the same queues and sizes as each scheduler' do
-      reported = GoodJob::AsyncExecutor.worker_pools(configuration).map do |pool|
-        [pool.queues.join(','), pool.concurrency, pool.shape.reactors, pool.shape.fibers_per_reactor]
-      end
+    {
+      'mixed segments'           => '+latency:2;io,downloads:3x4f;mixed;*:3',
+      'thread segments only'     => 'default:3;mailers',
+      'pipe-delimited pools'     => 'default:2;io:2x3f|downloads:4f',
+      'a segment without queues' => 'default:2;:3;io:4f',
+    }.each do |description, queue_string|
+      context "with #{description}" do
+        let(:queues) { queue_string }
 
-      expect(reported).to eq(built)
+        it 'reports the same queues and sizes as each scheduler' do
+          reported = GoodJob::AsyncExecutor.worker_pools(configuration).map do |pool|
+            [pool.queues.join(','), pool.concurrency, pool.shape.reactors, pool.shape.fibers_per_reactor]
+          end
+
+          expect(reported).to eq(built)
+        end
+      end
     end
   end
 end
