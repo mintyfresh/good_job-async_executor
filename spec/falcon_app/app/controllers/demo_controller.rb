@@ -6,8 +6,15 @@ class DemoController < ApplicationController
   def enqueue
     count = Integer(params.fetch(:count, 1))
     seconds = Float(params.fetch(:seconds, 0.5))
-    ActiveJob.perform_all_later(Array.new(count) { FalconSleepJob.new(seconds) })
+    barrier = params.fetch(:barrier, 'false') == 'true'
+    ActiveJob.perform_all_later(Array.new(count) { FalconSleepJob.new(seconds, barrier:) })
 
+    head :accepted
+  end
+
+  # Lets the jobs enqueued with `barrier=true` finish.
+  def release
+    FalconSleepJob.release!
     head :accepted
   end
 

@@ -6,12 +6,15 @@ require_relative '../support/falcon_server'
 
 module FalconAsyncServer
   JOBS = 100
-  JOB_SECONDS = 0.5
-  WALL_LIMIT = 3.0
+  JOB_SECONDS = 0.1
+  # How long all the jobs are held running, so /ping is timed against a fully loaded reactor.
+  HOLD_SECONDS = 1.0
   PING_P95_LIMIT = 0.1
   PING_INTERVAL = 0.01
   POLL_INTERVAL = 0.02
-  JOBS_TIMEOUT = 15
+  # Generous: these bound only a hang, and no assertion depends on how fast the runner is.
+  RUNNING_TIMEOUT = 30
+  JOBS_TIMEOUT = 30
 
   # Requests on one keep-alive connection, so each times the server's answer rather than a TCP handshake.
   class Client
@@ -36,9 +39,11 @@ module FalconAsyncServer
     end
   end
 
-  # Enqueues the jobs while timing a stream of /ping requests, and waits for the server to report them all performed.
+  # Enqueues jobs that block on a barrier, waits until every one is running at once, holds them there while timing a
+  # stream of /ping requests, then releases them and waits for the server to report them all performed.
   class Burst
-    attr_reader :wall
+    # /_stats while the jobs were held at the barrier, and after they were released and finished.
+    attr_reader :held
     attr_reader :stats
     attr_reader :pings
 
@@ -50,10 +55,11 @@ module FalconAsyncServer
       client = Client.new(@server)
       stop = Thread::Queue.new
       pinger = Thread.new { ping_until(stop) }
-      started = now
-      client.post("/enqueue?count=#{JOBS}&seconds=#{JOB_SECONDS}")
-      sleep POLL_INTERVAL until (@stats = client.stats).dig('jobs', 'performed') >= JOBS || now - started > JOBS_TIMEOUT
-      @wall = now - started
+      client.post("/enqueue?count=#{JOBS}&seconds=#{JOB_SECONDS}&barrier=true")
+      wait_for(RUNNING_TIMEOUT) { (@held = client.stats).dig('jobs', 'running') >= JOBS }
+      sleep HOLD_SECONDS
+      client.post('/release')
+      wait_for(JOBS_TIMEOUT) { (@stats = client.stats).dig('jobs', 'performed') >= JOBS }
       stop.close
       @pings = pinger.value.sort
       self
@@ -66,11 +72,17 @@ module FalconAsyncServer
     end
 
     def summary
-      format('%<jobs>d jobs in %<wall>.3fs, ping p95 %<p95>.1fms (n=%<n>d)',
-             jobs: stats.dig('jobs', 'performed'), wall:, p95: ping_p95 * 1000, n: pings.size)
+      format('%<jobs>d jobs, %<running>d running at once, ping p95 %<p95>.1fms (n=%<n>d)',
+             jobs: stats.dig('jobs', 'performed'), running: stats.dig('jobs', 'peak_running'), p95: ping_p95 * 1000,
+             n: pings.size)
     end
 
   private
+
+    def wait_for(timeout)
+      deadline = now + timeout
+      sleep POLL_INTERVAL until yield || now > deadline
+    end
 
     def ping_until(stop)
       client = Client.new(@server)
@@ -132,12 +144,12 @@ RSpec.describe 'GoodJob :async_server under Falcon', :falcon do # rubocop:disabl
     )
   end
 
-  it 'runs the jobs concurrently, finishing in under 2s', :aggregate_failures do
-    expect(burst.wall).to be < FalconAsyncServer::WALL_LIMIT
-    expect(burst.stats.dig('jobs', 'peak_running')).to be > FalconAsyncServer::JOBS / 2
+  it 'runs all the jobs at the same time, however fast the runner is', :aggregate_failures do
+    expect(burst.held.dig('jobs', 'running')).to eq(FalconAsyncServer::JOBS)
+    expect(burst.stats.dig('jobs', 'peak_running')).to eq(FalconAsyncServer::JOBS)
   end
 
-  it 'keeps answering /ping quickly while the jobs run', :aggregate_failures do
+  it 'keeps answering /ping quickly while all the jobs are running', :aggregate_failures do
     expect(burst.pings.size).to be >= 10
     expect(burst.ping_p95).to be < FalconAsyncServer::PING_P95_LIMIT
   end
