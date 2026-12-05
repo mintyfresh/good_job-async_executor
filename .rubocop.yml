@@ -140,6 +140,7 @@ RSpec/MultipleExpectations:
     - "spec/good_job/async_executor/integration_spec.rb"
     - "spec/integration/*_spec.rb"
     - "spec/good_job/async_executor/queue_shape_spec.rb"
+    - "spec/good_job/async_executor/worker_pool_spec.rb"
 
 RSpec/HookArgument:
   EnforcedStyle: each

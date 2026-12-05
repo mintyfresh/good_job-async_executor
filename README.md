@@ -93,6 +93,60 @@ sticky lease, such as `lease_connection`, lives). 500 fibers that query can need
 database's `max_connections` and the ActiveRecord pool for the number of jobs in flight, or run fewer fibers. GoodJob's
 own warning about the pool being smaller than its thread count counts fibers as threads.
 
+### Sizing database connections
+
+Without this gem, a count in the queue string is read with `to_i`, so a sizing formula built that way reads `io:500f`
+as 500 and `io:5x100f` as 5. These helpers read the queue string with the same parser that builds the schedulers (the
+same default for a missing count, and the same `ArgumentError` for an invalid one):
+
+```ruby
+GoodJob::AsyncExecutor.worker_pools                 # => [#<data WorkerPool queues=["default"], shape=...>, ...]
+GoodJob::AsyncExecutor.worker_threads_count         # threads in thread pools
+GoodJob::AsyncExecutor.worker_fibers_count          # fibers in fiber pools
+GoodJob::AsyncExecutor.worker_reactor_threads_count # reactor threads running those fibers
+GoodJob::AsyncExecutor.worker_concurrency           # threads + fibers: the most jobs in flight at once
+```
+
+Each takes an optional `GoodJob::Configuration` (default `GoodJob.configuration`). Each `WorkerPool` has `queues`
+(the segment's queue names, stripped, without the ordering `+`; `*` and a leading `-` are kept as written), `shape` (a
+`QueueShape`), `threads?`, `fibers?` and `concurrency`. For `'+latency:2;io,downloads:5x100f;*:3'`, the pools are
+`["latency"]` (2 threads), `["io", "downloads"]` (500 fibers on 5 reactors) and `["*"]` (3 threads), so
+`worker_concurrency` is 505.
+
+They build nothing and do not touch the database, so they work in an ERB `database.yml`. `worker_concurrency` is the
+number of ActiveRecord connection leases running jobs can need at once:
+
+```erb
+# config/database.yml
+<%
+  rails_max_threads = ENV.fetch('RAILS_MAX_THREADS', 5).to_i
+  # +1 for GoodJob's LISTEN notifier, +2 for cron and its other executors.
+  good_job_connections = GoodJob::AsyncExecutor.worker_concurrency + 1 + 2
+  max_connections =
+    case GoodJob.configuration.execution_mode
+    when :inline then rails_max_threads
+    when :external then GoodJob.cli? ? good_job_connections : rails_max_threads
+    when :async, :async_server, :async_all then rails_max_threads + good_job_connections
+    end
+%>
+production:
+  adapter: postgresql
+  database: app_production
+  max_connections: <%= max_connections %>
+```
+
+- `database.yml` is read while the app boots, before the `good_job` command applies its own flags, so set the queues
+  with `GOOD_JOB_QUEUES` or `config.good_job.queues` rather than `--queues` for this to see them.
+- Pipe-delimited subprocess pools (`'default:5|io:500f'`) are flattened, as GoodJob flattens them to run in one
+  process, so the helpers count every pool. A subprocess forked by the supervisor inherits the supervisor's
+  `GoodJob.configuration` and its `database.yml`, so this total covers each subprocess (each runs only its own pool).
+  For one subprocess's number, pass its configuration: `worker_concurrency(GoodJob.configuration.subprocess_configs[i])`.
+
+With [active_record-async_connection_pool](#with-active_record-async_connection_pool) (`raw_pool: true`), this number
+sizes the adapter pool (`max_connections`, whose default of 1024 is usually enough already), not the physical
+connections. Those are bounded by `max_raw_connections`, which should follow how many jobs run statements at once
+(see the sizing notes below), not the fiber count. Don't size `max_raw_connections` from `worker_concurrency`.
+
 ### With active_record-async_connection_pool
 
 The better fit is
