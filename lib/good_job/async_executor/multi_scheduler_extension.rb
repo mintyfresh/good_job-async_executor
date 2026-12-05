@@ -3,7 +3,7 @@
 
 require 'delegate'
 require 'good_job/async_executor/errors'
-require 'good_job/async_executor/queue_shape'
+require 'good_job/async_executor/queue_segment'
 
 module GoodJob
   module AsyncExecutor
@@ -78,55 +78,14 @@ module GoodJob
 
       #: (GoodJob::Configuration, **untyped) -> GoodJob::MultiScheduler
       def from_configuration(configuration, **)
-        segments = queue_segments(configuration)
-        shapes = segments.map { |segment| segment_shape(segment, configuration) }
-        return super unless shapes.any?(&:fibers?)
+        segments = QueueSegment.all(configuration)
+        return super unless segments.any? { |segment| segment.shape.fibers? }
 
-        queue_string = segments.zip(shapes).map { |segment, shape| shaped_segment(segment, shape) }.join(';')
-        pairs = segments.zip(shapes).map { |segment, shape| [queue_name(segment), (shape if shape.fibers?)] }
+        queue_string = segments.map(&:shaped).join(';')
+        pairs = segments.map { |segment| [segment.queue_name, (segment.shape if segment.shape.fibers?)] }
         MultiSchedulerExtension.with_pending_shapes(pairs) do
           super(ShapedConfiguration.new(configuration, queue_string), **)
         end
-      end
-
-    private
-
-      # The segment's queues, as GoodJob reads them and names the scheduler's performer.
-      #
-      #: (String) -> String?
-      def queue_name(segment)
-        segment.split(':').first&.strip.presence
-      end
-
-      # Split as GoodJob splits them. Pipe-delimited subprocess pools are flattened, as GoodJob does in-process.
-      #
-      #: (GoodJob::Configuration) -> Array[String]
-      def queue_segments(configuration)
-        if configuration.respond_to?(:flattened_queue_string)
-          queue_string = configuration.flattened_queue_string
-        else
-          queue_string = configuration.queue_string
-        end
-        queue_string.split(';').map(&:strip)
-      end
-
-      #: (String, GoodJob::Configuration) -> QueueShape
-      def segment_shape(segment, configuration)
-        count = segment.split(':')[1]&.strip.presence
-        # `max_threads` exists in every supported GoodJob version (later ones alias it to `threads`).
-        default_threads = configuration.max_threads
-        begin
-          QueueShape.parse(count, default_threads:)
-        rescue ArgumentError => error
-          raise ArgumentError, "Invalid queue segment #{segment.inspect}: #{error.message}"
-        end
-      end
-
-      #: (String, QueueShape) -> String
-      def shaped_segment(segment, shape)
-        return segment unless shape.fibers?
-
-        "#{queue_name(segment)}:#{shape.max_concurrency}"
       end
     end
   end
